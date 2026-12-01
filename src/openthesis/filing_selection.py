@@ -2,9 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date
+import re
 
 from .domain import FilingDocument
 from .disclosure_identity import DisclosureIdentityResolver
+
+
+_CN_ENGLISH_EDITION_RE = re.compile(
+    r"[（(]\s*英文\s*[）)]|英文版|英文全文|英文报告|英文報告|\benglish\b",
+    re.I,
+)
+
+
+def is_cn_english_edition_title(title: str) -> bool:
+    return bool(_CN_ENGLISH_EDITION_RE.search(str(title or "")))
 
 
 ANNUAL = "ANNUAL_REPORT"
@@ -201,7 +212,7 @@ def _document_authority(filing: FilingDocument) -> int:
     company_id = (filing.company_cik or "").casefold()
     rank = 0
     if company_id.startswith("cn_a:"):
-        if any(token in title for token in ("港股公告", "h股公告", "英文版", "english")):
+        if any(token in title for token in ("港股公告", "h股公告")) or is_cn_english_edition_title(title):
             rank -= 100
         if any(token in title for token in ("年度报告", "年度報告", "annual report")):
             rank += 30

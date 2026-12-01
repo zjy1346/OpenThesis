@@ -15,6 +15,7 @@ pub struct CapabilityProfile {
     pub output_limit: Option<u32>,
     pub allow_unbounded_output: bool,
     pub upstream: String,
+    pub thinking_protocol: Option<String>,
 }
 
 impl Default for CapabilityProfile {
@@ -22,7 +23,7 @@ impl Default for CapabilityProfile {
         Self { source: "legacy".into(), json_output: "prompt_json".into(), stream: "none".into(), include_usage: false,
             usage: "unknown".into(), output_parameter: "unknown".into(),
             output_semantics: "unknown".into(), output_limit: None,
-            allow_unbounded_output: false, upstream: "unknown".into() }
+            allow_unbounded_output: false, upstream: "unknown".into(), thinking_protocol: None }
     }
 }
 
@@ -30,7 +31,13 @@ impl CapabilityProfile {
     pub fn compatible_default(protocol: &str) -> Self {
         Self { source:"compatible_default".into(), stream:if protocol == "ollama" {"ndjson"} else {"sse"}.into(),
             output_parameter:if protocol == "ollama" {"num_predict"} else {"max_tokens"}.into(),
-            output_semantics:"visible_output_tokens_only".into(), ..Default::default() }
+            ..Default::default() }
+    }
+
+    pub fn migrate_automatic_output_semantics(&mut self) {
+        if self.source == "compatible_default" && self.output_semantics == "visible_output_tokens_only" {
+            self.output_semantics = "unknown".into();
+        }
     }
 
     pub fn validate(&self, protocol: &str) -> Result<(), String> {
@@ -46,6 +53,10 @@ impl CapabilityProfile {
             || (protocol == "ollama" && (self.stream == "sse" || !["unknown", "num_predict"].contains(&self.output_parameter.as_str())))
             || (protocol == "chat_completions" && (self.stream == "ndjson" || self.output_parameter == "num_predict"))
             || (self.include_usage && self.stream != "sse")
+            || self.thinking_protocol.as_deref().is_some_and(|value| {
+                protocol != "chat_completions" || self.source != "user"
+                    || !["deepseek_chat", "openai_effort"].contains(&value)
+            })
         { return Err("Unsupported connection protocol or capability declaration".into()); }
         Ok(())
     }
@@ -67,6 +78,42 @@ impl CapabilityProfile {
         if self.output_parameter == "num_predict" { payload["options"]["num_predict"] = json!(tokens); }
         else { payload[&self.output_parameter] = json!(tokens); }
         Ok(Some((tokens, self.output_parameter.clone(), self.output_semantics.clone())))
+    }
+}
+
+pub(crate) fn thinking_levels(
+    provider: &str, endpoint: &str, protocol: &str, model: &str, profile: Option<&CapabilityProfile>,
+) -> Option<&'static str> {
+    if protocol != "chat_completions" { return None; }
+    let official_deepseek = provider == "deepseek"
+        && reqwest::Url::parse(endpoint).ok().is_some_and(|url| {
+            url.scheme() == "https" && url.host_str() == Some("api.deepseek.com")
+        })
+        && ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-flash"].contains(&model);
+    if official_deepseek { return Some("deepseek_chat"); }
+    match profile.filter(|profile| profile.source == "user").and_then(|profile| profile.thinking_protocol.as_deref()) {
+        Some("deepseek_chat") => Some("deepseek_chat"),
+        Some("openai_effort") => Some("openai_effort"),
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_thinking(payload: &mut Value, protocol: Option<&str>, level: &str) -> Option<&'static str> {
+    match (protocol, level) {
+        (Some("deepseek_chat"), "off") => {
+            payload["thinking"] = json!({"type": "disabled"});
+            Some("off")
+        }
+        (Some("deepseek_chat"), "low" | "high" | "max") => {
+            payload["thinking"] = json!({"type": "enabled"});
+            payload["reasoning_effort"] = json!(level);
+            match level { "low" => Some("low"), "high" => Some("high"), _ => Some("max") }
+        }
+        (Some("openai_effort"), "low" | "medium" | "high") => {
+            payload["reasoning_effort"] = json!(level);
+            match level { "low" => Some("low"), "medium" => Some("medium"), _ => Some("high") }
+        }
+        _ => None,
     }
 }
 
@@ -165,6 +212,7 @@ mod tests {
         let mut payload=json!({}); profile.apply_budget(&mut payload,4000).unwrap();
         assert_eq!(profile.stream,"sse"); assert_eq!(payload["max_tokens"],4000);
         assert_eq!(profile.source,"compatible_default"); assert_eq!(profile.usage,"unknown");
+        assert_eq!(profile.output_semantics, "unknown");
         assert!(!profile.allow_unbounded_output);
     }
     #[test]

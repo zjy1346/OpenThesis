@@ -6,7 +6,7 @@ import hashlib
 import json
 import threading
 
-TEMPLATE_VERSION = "frozen-source-prefix-332-v1"
+TEMPLATE_VERSION = "frozen-source-prefix-344-v1"
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_ENTRIES = 16
 _lock = threading.RLock()
@@ -152,6 +152,23 @@ def source_evidence_closure(context, evidence_ids):
                 closure.add(identity)
                 pending.append(identity)
     return closure
+
+
+def coverage_material_registry(value, registry):
+    """Bind each coverage request to its own complete original text registry."""
+    result = {}
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            reference = node.get("material_ref")
+            if len(node) == 1 and isinstance(reference, str) and reference in registry:
+                result[reference] = registry[reference]
+            else:
+                pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return dict(sorted(result.items()))
 
 
 def compact_record_table(records):
@@ -399,6 +416,15 @@ def compiled_source_package(context_json: str, role: str, required_evidence_ids=
         if key in materials:
             current_state[key] = materials[key]
             materials[key] = {"request_path_ref": ["reading_assignment", "current_research_state", key]}
+    if assigned and isinstance(current_state.get("repair_catalog"), list):
+        # The ID-to-location catalogue is a host lookup index, not a filing
+        # or a finding. It used to travel whole in every unrelated role and
+        # duplicate the qualified data of already selected repair rows.
+        current_state["repair_catalog"] = {
+            "unadmitted_record_count": len(current_state["repair_catalog"]),
+            "catalog_scope": "host_lookup_only",
+            "policy": "Use physically supplied assigned observations only. Do not treat catalogue entries as evidence.",
+        }
     if isinstance(reading, dict) and "delegated_sources" in reading:
         reading["delegated_sources"] = compact_record_table(reading["delegated_sources"])
     moved = relocate_source_paths({"common_core": core, "research_context": materials,

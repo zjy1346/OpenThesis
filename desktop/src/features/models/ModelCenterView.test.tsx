@@ -136,7 +136,7 @@ describe("ModelCenterView", () => {
     await screen.findByRole("dialog", { name: "Manage models" });
     expect(saveProviderConnection).toHaveBeenCalledWith(expect.objectContaining({
       provider_id: "custom", endpoint: "https://models.example.test/v1", protocol: "chat_completions",
-      capability_profile: expect.objectContaining({ source: "compatible_default", stream: "sse", json_output: "prompt_json", output_parameter: "max_tokens", output_semantics: "visible_output_tokens_only", allow_unbounded_output: false, include_usage: false, usage: "unknown", upstream: "unknown" }),
+      capability_profile: expect.objectContaining({ source: "compatible_default", stream: "sse", json_output: "prompt_json", output_parameter: "max_tokens", output_semantics: "unknown", allow_unbounded_output: false, include_usage: false, usage: "unknown", upstream: "unknown" }),
       transport: { endpoint_mode: "base", models_endpoint: null, network_mode: "system", proxy_url: null },
     }));
     expect(callMetadata<[Parameters<typeof saveProviderConnection>[0]]>(saveProviderConnection).invocationCallOrder[0]).toBeLessThan(callMetadata<[string, string]>(setProviderConnectionSecret).invocationCallOrder[0]);

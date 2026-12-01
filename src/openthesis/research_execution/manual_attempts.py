@@ -33,6 +33,7 @@ def _request_wire(row, now):
         "configuration_fingerprint": row["configuration_fingerprint"],
         "state": row["state"], "response_received": bool(row["response_received"]),
         "has_candidate": row["candidate_json"] is not None,
+        "has_received_body": bool(row["has_received_body"]) if "has_received_body" in row.keys() else False,
         "lease_until": row["lease_until"]}
     value["identity_digest"] = digest(value)
     value["active"] = row["state"] == "running" and row["lease_until"] > now
@@ -44,7 +45,8 @@ def _request_wire(row, now):
 def read_wire_states(db, run_id: str, now: float) -> tuple[dict, ...]:
     """Safe, content-free snapshot for planner and authorization binding."""
     result = [_request_wire(row, now) for row in db.execute(
-        "SELECT * FROM model_request_journal WHERE run_id=? ORDER BY request_id", (run_id,))]
+        """SELECT j.*,EXISTS(SELECT 1 FROM model_received_candidates c WHERE c.request_id=j.request_id) AS has_received_body
+        FROM model_request_journal j WHERE run_id=? ORDER BY request_id""", (run_id,))]
     for row in db.execute("""SELECT a.*,p.payload_json FROM recovery_actions a
         JOIN recovery_plans p ON p.plan_id=a.plan_id
         JOIN recovery_incidents i ON i.incident_id=a.incident_id

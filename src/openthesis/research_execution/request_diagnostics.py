@@ -88,19 +88,14 @@ def safe_compilation_diagnostic(value):
 
 
 def message_accounting(system, user, measurement):
-    encode = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    from .compiled_prompt import inspect_prompt
+    user = inspect_prompt(user)
     sizes = {name: 0 for name in ("fixed_contract", "common_facts", "originals",
         "upstream_findings", "supplements", "task_control", "json_envelope")}
     sizes["fixed_contract"] = len(system.encode())
-    fields = {}
-    try:
-        payload = json.loads(user)
-    except (ValueError, TypeError):
-        payload = None
-    if isinstance(payload, dict):
-        for key, value in payload.items():
-            size = len(encode(value))
-            fields[key] = size
+    fields = {name: end - start for name, start, end, _hash in user.receipt["fields"]}
+    if fields:
+        for key, size in fields.items():
             sizes["fixed_contract" if key in _CONTRACT else _GROUPS.get(key, "task_control")] += size
         sizes["json_envelope"] = len(user.encode()) - sum(fields.values())
     else:
@@ -142,16 +137,12 @@ class PrefixObservations:
         self._bytes = 0
 
     def observe(self, route, system, user):
-        try:
-            payload = json.loads(user)
-        except (ValueError, TypeError):
-            payload = {}
-        packet = payload.get("source_package") if isinstance(payload, dict) else None
-        group = packet.get("packet_id", "non-research") if isinstance(packet, dict) else "non-research"
+        from .compiled_prompt import inspect_prompt
+        user = inspect_prompt(user)
+        group = user.receipt["packet_id"]
         key = (route, group)
         wire = system.encode() + b"\x00" + user.encode()
-        field_hashes = [(name, hashlib.sha256(json.dumps(value, ensure_ascii=False,
-            separators=(",", ":")).encode()).hexdigest()) for name, value in payload.items()] if isinstance(payload, dict) else []
+        field_hashes = [(name, checksum) for name, _start, _end, checksum in user.receipt["fields"]]
         with self._lock:
             previous = self._entries.pop(key, None)
             result = {"group": group, "observation": "first_read", "lcp_bytes": None,

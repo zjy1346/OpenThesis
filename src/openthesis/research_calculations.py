@@ -80,7 +80,7 @@ def _prior_year(left: Mapping, right: Mapping) -> bool:
     return True
 
 
-def prove_calculation(claim: dict, records: list[dict]) -> CalculationProof:
+def prove_calculation(claim: dict, records: list[dict], *, derive_value: bool = False) -> CalculationProof:
     formula_name = claim.get("formula")
     formula = FORMULAS.get(formula_name) if isinstance(formula_name, str) else None
     if formula is None or claim.get("concept") != formula_name:
@@ -151,7 +151,7 @@ def prove_calculation(claim: dict, records: list[dict]) -> CalculationProof:
             # its exact serialization too, not a global relative tolerance;
             # otherwise repeating ratios could never be expressed by JSON.
             canonical_result = _number(float(result))
-            if _number(claim.get("value")) not in (result, canonical_result):
+            if not derive_value and _number(claim.get("value")) not in (result, canonical_result):
                 return CalculationProof("CLAIM_CALCULATION_VALUE_CONFLICT")
     except (KeyError, InvalidOperation, ValueError, TypeError, ArithmeticError):
         return CalculationProof("CLAIM_CALCULATION_VALUE_INVALID")

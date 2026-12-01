@@ -234,6 +234,8 @@ class ResearchOrchestrator:
         workflow.manual_authorization_id = request.manual_authorization_id
         workflow.local_revalidation = request.local_only
         workflow.budget_gap_resume = request.budget_only
+        if request.target == "independent-review":
+            return workflow.review_saved(request.run, list(request.artifacts), progress=progress)
         if request.target == "synthesis":
             return workflow.retry_synthesis(request.run, deepcopy(list(request.artifacts)),
                                             deepcopy(list(request.facts)))

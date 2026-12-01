@@ -20,7 +20,6 @@ from typing import Any, Callable, Protocol, Sequence
 import hashlib
 import inspect
 import json
-import calendar
 import math
 import multiprocessing as mp
 import os
@@ -35,7 +34,7 @@ import types
 # Kept stable for cache-key continuity. Targeted taxonomy dependency is stored
 # separately in each cache payload so unaffected ASTs remain reusable.
 _PDF_TAXONOMY_VERSION = "canonical-taxonomy-v1"
-_PDF_CACHE_POLICY_VERSION = "parse-cache-v5-source-label-boundaries"
+_PDF_CACHE_POLICY_VERSION = "parse-cache-v6-split-date-headers"
 
 
 @dataclass
@@ -78,14 +77,20 @@ from .financial_sources.amount_disclosures import (
     DISCLOSURE_VERSION, disclosure_page_needed, extract_disclosure_candidates,
 )
 from .financial_sources.note_disclosures import NOTE_DISCLOSURE_VERSION, NOTE_DISCLOSURE_VERSIONS, extract_note_candidates
+from .financial_sources.product_disclosures import (
+    PRODUCT_DISCLOSURE_VERSION, extract_product_candidates, product_table_page_needed,
+)
+from .financial_sources.parallel_units import VERSION as PARALLEL_UNIT_VERSION, parallel_unit_reference
 
-_SOURCE_DISCLOSURE_VERSION = DISCLOSURE_VERSION + "/" + NOTE_DISCLOSURE_VERSION
+_SOURCE_DISCLOSURE_VERSION = "/".join((DISCLOSURE_VERSION, NOTE_DISCLOSURE_VERSION,
+                                      PRODUCT_DISCLOSURE_VERSION, PARALLEL_UNIT_VERSION))
 from .disclosure_identity import DisclosureIdentityResolver, _title_report_year
 from .financial_compatibility import FinancialRulesSnapshot
 from .financial_statement_identity import STATEMENT_TITLE_MARKERS, classify_statement_title, is_narrative_title_tail, statement_title_evidence_id
 from .financial_statement_identity import STATEMENT_MAPPING_VERSION, needs_statement_remap, statement_mapping_affected
 from .financial_taxonomy import (
     FINANCIAL_LABEL_ALIASES, FINANCIAL_MAPPING_VERSION, cost_row_alias_conflicts,
+    is_profit_attribution_heading,
     cost_row_concept, cost_row_mentions,
     balance_component_row_concept,
     cash_flow_total_label_matches, comprehensive_income_row_concept,
@@ -105,7 +110,10 @@ from .financial_taxonomy import (
 )
 from .financial_sources.document_units import DocumentUnitResolution, discover_document_units
 from .financial_sources.pdf_document_units import read_document_context, read_document_units
-from .financial_sources.statement_periods import StatementPeriodDeclaration, statement_period_declarations, statement_period_gaps, period_gap_evidence
+from .financial_sources.statement_periods import (
+    StatementPeriodDeclaration, chinese_month_interval, period_gap_evidence,
+    statement_period_declarations, statement_period_gaps,
+)
 from .vision_financials import (
     VISION_MAX_PAGES,
     VisionFallbackConfig,
@@ -420,6 +428,7 @@ class _CheckpointPdfWindowWorker:
         engine = FinancialIngestionEngine(
             max_workers=1,
             compatibility_rules=self.compatibility_rules,
+            checkpoint_dir=self.checkpoint_directory or None,
         )
         facts, refs = engine._parse_pdf_ast(
             self.local_path,
@@ -444,6 +453,7 @@ class _CheckpointPdfDocumentSession:
         self.engine = FinancialIngestionEngine(
             max_workers=1,
             compatibility_rules=worker.compatibility_rules,
+            checkpoint_dir=worker.checkpoint_directory or None,
         )
         self.pdf = None
         text_cache_started = time.monotonic()
@@ -660,18 +670,20 @@ def _labels_for_rules(rules: FinancialRulesSnapshot | None) -> dict[str, tuple[s
     return labels
 
 
-def _cost_mapping_recompile_needed(
+def _financial_mapping_recompile_needed(
     facts: Sequence[dict[str, Any] | FinancialFact],
     mapping_version: str | None,
     evidence: Sequence[dict[str, Any] | EvidenceRef] = (),
 ) -> bool:
-    """Invalidate stale mapping generations only for cost-related documents.
+    """Invalidate stale mapping generations for affected printed row families.
 
     Prior generations could map ``营业总成本`` into the single COGS concept,
     but an apparently-correct COGS row from that generation also cannot prove
     that the newly-separated total-cost row was considered. Reparse the exact
     document when either its canonical concepts or retained source labels
-    touch either cost family. Cost-free documents stay reusable. Current
+    touch either cost family. Prior profit mappings can also miss a disclosed
+    allocation leaf even if the total profit is present; those documents must
+    be remapped too. Unaffected cost/profit-free sources stay reusable. Current
     generation entries are reused and continue through ordinary validators.
     """
 
@@ -684,8 +696,9 @@ def _cost_mapping_recompile_needed(
         else:
             concept = getattr(fact, "concept", "")
             labels = (getattr(fact, "reported_concept", ""), getattr(fact, "raw_text", ""), getattr(fact, "excerpt", ""))
-        if concept in {"cost_of_revenue", "total_operating_cost"} or any(
-            cost_row_mentions(label) for label in labels
+        if concept in {"cost_of_revenue", "total_operating_cost", "net_income", "parent_net_income", "minority_interest_profit"} or any(
+            cost_row_mentions(label) or profit_row_concept(label) is not None
+            or "attributableto" in _label_compact(label) for label in labels
         ):
             return True
     return False
@@ -1091,22 +1104,8 @@ def _period_header_bounds(text: str) -> tuple[str, str, str]:
         if start and end and start <= end:
             return start, end, "explicit_header_interval"
 
-    # Common compact interim header, for example 2025年1-6月 / 2025年1—9月.
-    month_range = re.search(
-        r"(?P<year>20\d{2})年(?P<start>\d{1,2})\s*[-—–至到]\s*(?P<end>\d{1,2})月",
-        value,
-    )
-    if month_range:
-        year, first_month, last_month = map(int, month_range.groups())
-        try:
-            start = date(year, first_month, 1).isoformat()
-            end_day = calendar.monthrange(year, last_month)[1]
-            end = date(year, last_month, end_day).isoformat()
-        except (ValueError, TypeError):
-            pass
-        else:
-            if first_month <= last_month:
-                return start, end, "explicit_header_interval"
+    if interval := chinese_month_interval(value):
+        return interval[0].isoformat(), interval[1].isoformat(), "explicit_header_interval"
 
     dates: list[str] = []
     for pattern in (
@@ -1242,15 +1241,40 @@ def _vertical_date_header_cells(rows: Sequence[PdfRowAST], index: int) -> tuple[
     result = []
     row = rows[index]
     for cell in _period_header_cells(row.cells):
-        year = re.fullmatch(r"\s*((?:19|20)\d{2})\s*年\s*", cell.text)
+        quarter = re.fullmatch(r"\s*20\d{2}\s*年\s*(?:前|第)[一二三四]季度\s*", cell.text)
+        if quarter:
+            # A spanning 项目 label can occupy its own visual row between
+            # the period name and the parenthesized month range.
+            tails = [
+                part for below in rows[index + 1:index + 3] for part in below.cells
+                if 0 <= part.top - cell.bottom <= 12
+                and min(cell.x1, part.x1) > max(cell.x0, part.x0)
+                and re.fullmatch(r"\s*[（(]\s*\d{1,2}\s*[-－—–至到]\s*\d{1,2}\s*月\s*[）)]\s*", part.text)
+            ]
+            if len(tails) == 1 and chinese_month_interval(cell.text + tails[0].text):
+                tail = tails[0]
+                result.append(PdfCellAST(cell.text.strip() + " " + tail.text.strip(),
+                    min(cell.x0, tail.x0), cell.top, max(cell.x1, tail.x1), tail.bottom))
+                continue
+        year = re.fullmatch(r"\s*(?:截至|截止|于|於)?\s*((?:19|20)\d{2})\s*年\s*", cell.text)
         if year is None or index + 1 >= len(rows):
             result.append(cell)
             continue
         below = rows[index + 1]
+        restatement = [
+            part for part in below.cells if 0 <= part.top - cell.bottom <= 15
+            and min(cell.x1, part.x1) > max(cell.x0, part.x0)
+            and re.fullmatch(r"\s*[（(](?:经重述|經重述|经重列|經重列|restated)[）)]\s*", part.text, re.I)
+        ]
+        if len(restatement) == 1:
+            tail = restatement[0]
+            result.append(PdfCellAST(cell.text.strip() + tail.text.strip(),
+                cell.x0, cell.top, cell.x1, tail.bottom))
+            continue
         tails = [part for part in below.cells
             if 0 <= part.top - cell.bottom <= 12
             and min(cell.x1, part.x1) > max(cell.x0, part.x0)
-            and re.fullmatch(r"\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*", part.text)]
+            and re.fullmatch(r"\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*(?:止)?\s*", part.text)]
         if len(tails) == 1:
             tail = tails[0]
             literal = cell.text.strip() + tail.text.strip()
@@ -1285,17 +1309,35 @@ def _period_columns(
     # Bind the header axis before deduplicating years. Neither axis order nor
     # a repeated year is authority to relabel a bank-only value as a group.
     scope_interval = None
-    scope_aliases = {"本集团": "consolidated", "集团": "consolidated", "thegroup": "consolidated",
-        "本行": "parent", "本公司": "parent", "thebank": "parent", "thecompany": "parent"}
+    scope_aliases = {
+        "本集团": "consolidated", "集团": "consolidated", "thegroup": "consolidated",
+        "合并": "consolidated", "合併": "consolidated", "合并报表": "consolidated", "合併報表": "consolidated", "consolidated": "consolidated",
+        "本行": "parent", "本公司": "parent", "thebank": "parent", "thecompany": "parent",
+        "公司": "parent", "母公司": "parent", "公司报表": "parent", "母公司报表": "parent", "company": "parent", "parent": "parent",
+    }
     if scope:
         for axis_row in rows[:12]:
-            axes = [(scope_aliases[normalize_financial_label(cell.text)], (cell.x0+cell.x1)/2)
-                for cell in axis_row.cells if normalize_financial_label(cell.text) in scope_aliases]
-            if len(axes) == 2 and {role for role, _ in axes} == {"consolidated", "parent"}:
-                axes.sort(key=lambda item: item[1])
-                boundary = (axes[0][1] + axes[1][1])/2
-                scope_interval = (-float("inf"), boundary) if axes[0][0] == scope else (boundary, float("inf"))
-                break
+            axes = [
+                (scope_aliases[normalize_financial_label(cell.text)], cell.x0, cell.x1, (cell.x0 + cell.x1) / 2)
+                for cell in axis_row.cells
+                if normalize_financial_label(cell.text) in scope_aliases
+            ]
+            cons_axes = [item for item in axes if item[0] == "consolidated"]
+            parent_axes = [item for item in axes if item[0] == "parent"]
+            if cons_axes and parent_axes:
+                if max(item[3] for item in cons_axes) < min(item[3] for item in parent_axes):
+                    left_edge = max(item[2] for item in cons_axes)
+                    right_edge = min(item[1] for item in parent_axes)
+                    boundary = (left_edge + right_edge) / 2 if left_edge < right_edge else (max(item[3] for item in cons_axes) + min(item[3] for item in parent_axes)) / 2
+                    scope_interval = (-float("inf"), boundary) if scope == "consolidated" else (boundary, float("inf"))
+                    break
+                if max(item[3] for item in parent_axes) < min(item[3] for item in cons_axes):
+                    left_edge = max(item[2] for item in parent_axes)
+                    right_edge = min(item[1] for item in cons_axes)
+                    boundary = (left_edge + right_edge) / 2 if left_edge < right_edge else (max(item[3] for item in parent_axes) + min(item[3] for item in cons_axes)) / 2
+                    scope_interval = (boundary, float("inf")) if scope == "consolidated" else (-float("inf"), boundary)
+                    break
+    dual_row_index: int | None = None
     for row_index, row in enumerate(rows):
         if _is_narrative_date_header(row.text):
             continue
@@ -1314,7 +1356,8 @@ def _period_columns(
             if scope_interval is not None and not scope_interval[0] <= (cell.x0+cell.x1)/2 <= scope_interval[1]:
                 continue
             period_bounds = _period_header_bounds(cell.text)
-            effective_year = _effective_period_year(cell.text)
+            effective_year = (int(period_bounds[1][:4]) if period_bounds[0]
+                              else _effective_period_year(cell.text))
             if effective_year is not None:
                 rank = _period_revision_rank(cell.text)
                 candidate = (rank, (cell.x0 + cell.x1) / 2, cell.text.strip())
@@ -1327,7 +1370,7 @@ def _period_columns(
             match = re.fullmatch(
                 r"\s*(20\d{2})(?:年(?:度|半年度|半年度报告|中期|第?[一二三四1234]季度|"
                 r"[1-9]\d?\s*[-—–至]\s*[1-9]\d?\s*月)?)?\s*"
-                r"(?:[（(](?:调整[前后]|重述[前后]|經重列|经重列|未重列|"
+                r"(?:[（(](?:调整[前后]|重述[前后]|經重述|经重述|經重列|经重列|未重列|"
                 r"restated|adjusted|revised|before\s*adjustment|unadjusted)[）)])?\s*",
                 cell.text, flags=re.I,
             )
@@ -1355,6 +1398,7 @@ def _period_columns(
         if len(candidates) >= 2:
             if dual is None:
                 dual = candidates
+                dual_row_index = row_index
             # Source-column lineage should use the actual table axis. A
             # separate prose/date line such as "Year ended December 31,
             # 2025" can resolve period_end, but cannot replace a visible
@@ -1439,10 +1483,26 @@ def _period_columns(
     if not candidates:
         return ()
     centers = [center for _, center in candidates]
+    delta_centers: list[float] = []
+    if dual is not None and dual_row_index is not None:
+        header_window = rows[max(0, dual_row_index - 2):min(len(rows), dual_row_index + 3)]
+        for hrow in header_window:
+            for cell in hrow.cells:
+                if _parse_number(cell.text) is not None:
+                    continue
+                norm = re.sub(r"\s+", "", cell.text.casefold())
+                if any(marker in norm for marker in ("增减", "增減", "变动", "變動", "变化", "變化", "同比", "本年比上年", "本年末比上年末", "change", "increase", "yoy")):
+                    dcenter = (cell.x0 + cell.x1) / 2
+                    if scope_interval is not None and not (scope_interval[0] <= dcenter <= scope_interval[1]):
+                        continue
+                    if not any(abs(dcenter - c) <= 12 for c in centers):
+                        delta_centers.append(dcenter)
+    barrier_centers = sorted([*centers, *delta_centers])
     result: list[_PeriodColumn] = []
     for index, (year, center) in enumerate(candidates):
-        left = (centers[index - 1] + center) / 2 if index else center - 90
-        right = (center + centers[index + 1]) / 2 if index + 1 < len(centers) else center + 90
+        pos = min(range(len(barrier_centers)), key=lambda idx: abs(barrier_centers[idx] - center))
+        left = (barrier_centers[pos - 1] + center) / 2 if pos > 0 else center - 90
+        right = (center + barrier_centers[pos + 1]) / 2 if pos + 1 < len(barrier_centers) else center + 90
         if scope_interval is not None:
             left, right = max(left, scope_interval[0]), min(right, scope_interval[1])
         currency = ""
@@ -1500,9 +1560,21 @@ def _summary_roe_period_columns(
     # ROE, not the first pair of dates elsewhere on this page. Callers pass
     # only rows preceding this ratio, so a later table cannot relabel it.
     for index in range(len(rows) - 1, -1, -1):
-        periods = [_period_header_bounds(cell.text) for cell in rows[index].cells]
+        row = rows[index]
+        periods = [_period_header_bounds(cell.text) for cell in row.cells]
         intervals = [period for period in periods if period[0] and period[1]]
-        if len({period[:2] for period in intervals}) >= 2:
+        explicit_years = {
+            m[1]
+            for cell in row.cells
+            if (m := re.fullmatch(
+                r"\s*(20\d{2})(?:年(?:末|底|度|半年度|半年度报告|中期|第?[一二三四1234]季度|"
+                r"[1-9]\d?\s*[-—–至]\s*[1-9]\d?\s*月)?)?\s*"
+                r"(?:[（(](?:调整[前后]|重述[前后]|經重列|经重列|未重列|"
+                r"restated|adjusted|revised|before\s*adjustment|unadjusted)[）)])?\s*",
+                cell.text, flags=re.I,
+            ))
+        }
+        if len({period[:2] for period in intervals}) >= 2 or len(explicit_years) >= 2:
             columns = _period_columns(rows[index:])
             if len(columns) >= 2:
                 return columns
@@ -1561,7 +1633,7 @@ def _period_revision_rank(header: str) -> int:
 
     compact = re.sub(r"\s+", "", str(header).casefold())
     if any(marker in compact for marker in (
-        "调整后", "重述后", "經重列", "经重列", "restated", "adjusted", "revised",
+        "调整后", "重述后", "經重述", "经重述", "經重列", "经重列", "restated", "adjusted", "revised",
     )):
         return 3
     if any(marker in compact for marker in (
@@ -1670,7 +1742,7 @@ def _unit_evidence_excerpt(text: str, rules: FinancialRulesSnapshot | None = Non
 def _extra_money_unit_evidence(
     fact_id: str, filing: FilingDocument, *, excerpt: str,
     column: _PeriodColumn | None, page: int, currency: str,
-    scale: Decimal, scope: str, document_units: DocumentUnitResolution | None,
+    scale: Decimal, scope: str, document_units: DocumentUnitResolution | None, statement: str = "",
 ) -> tuple[EvidenceRef, ...]:
     """Bind separate currency and multiplier declarations to their source.
 
@@ -1715,6 +1787,10 @@ def _extra_money_unit_evidence(
             and primary.scale_explicit and primary.scales == frozenset({"1"})):
         refs.extend(ref for ref in document_units.statutory_presentation
                     if ref.evidence_id.startswith("unit:statutory:"))
+    if not currencies and not refs and currency == "CNY" and primary.scales == frozenset({"1"}):
+        proof = parallel_unit_reference(filing, statement, page, scope)
+        if proof is not None:
+            refs.append(proof)
     return tuple(refs)
 
 
@@ -2514,10 +2590,12 @@ def _attribution_context(rows: Sequence[PdfRowAST], start: int) -> str:
         return ""
     current_labels = [cell for cell in rows[start].cells if _parse_number(cell.text) is None]
     anchor = min((cell.x0 for cell in current_labels), default=None)
-    for row in rows[max(0, start - 2):start]:
+    for row in reversed(rows[max(0, start - 2):start]):
         label = _row_label_text(row)
         compact = _label_compact(label)
-        if "attributableto" not in compact and "归属于" not in label:
+        if not is_profit_attribution_heading(label):
+            if _ownership_context_boundary(row, compact):
+                break
             continue
         label_body = financial_label_body(label).strip()
         has_formal_ordinal = label_body.casefold() != label.strip().casefold()
@@ -2844,6 +2922,8 @@ def _is_summary_page(page_text: str, rows: Sequence[PdfRowAST], rules: Financial
     roe_labels = (*labels["reported_roe"], *labels["reported_roe_excluding_nonrecurring"])
     if any(_label_compact(label) in compact for label in roe_labels):
         return True
+    if any(marker in compact for marker in ("主要会计数据", "主要财务指标", "主要會計數據", "主要財務指標")) and _statement_context(page_text, rules) is None:
+        return True
     return any(
         any(_label_compact(label) in _label_compact(_row_label_text(_merge_visual_rows(rows, index, rules)))
             for label in roe_labels)
@@ -2990,16 +3070,16 @@ def _vision_failed_pages(
         titles = {
             "income_statement": (
                 "consolidated income", "income statement", "statement of profit",
-                "profit and loss", "profit or loss", "合并利润表", "合并损益表", "利润表",
+                "profit and loss", "profit or loss", "合并及公司利润表", "合并利润表", "合并损益表", "利润表",
             ),
             "balance_sheet": (
                 "consolidated balance", "balance sheet", "statement of financial position",
-                "合并资产负债表", "资产负债表",
+                "合并及公司资产负债表", "合并资产负债表", "资产负债表",
             ),
             "cash_flow": (
                 "consolidated statement of cash", "statement of cash flows",
                 "cash flow statement", "cash flows from operating",
-                "合并现金流量表", "现金流量表",
+                "合并及公司现金流量表", "合并现金流量表", "现金流量表",
             ),
         }
         present = {fact.statement for fact in existing_facts}
@@ -4623,14 +4703,21 @@ def _candidate_pages_from_text(
             # Exact explicit audit/note sentences are independent candidates,
             # not a reason to widen all statement continuation windows.
             summary_pages.add(page_number)
+        if product_table_page_needed(text, page_texts[page_number - 2] if page_number > 1 else ""):
+            summary_pages.add(page_number)
         if scoped_units.note_text_for_page(page_number) is not None:
             summary_pages.add(page_number)
         if any(_label_compact(label) in _label_compact(compact) for label in roe_labels):
             # ROE is commonly disclosed in a standalone performance table
             # outside the three formal statements. Keep the exact page in
             # the bounded coordinate pass without widening its continuation
-            # window to unrelated narrative pages.
+            # window to unrelated narrative pages, while retaining an immediately
+            # preceding summary-metrics header page if the table spans a page break.
             summary_pages.add(page_number)
+            if page_number > 1:
+                prev_compact = _label_compact(re.sub(r"\s+", "", page_texts[page_number - 2]).casefold())
+                if any(marker in prev_compact for marker in ("主要会计数据", "主要财务指标", "主要會計數據", "主要財務指標", "财务摘要", "financialhighlights", "financialsummary")):
+                    summary_pages.add(page_number - 1)
         if catalog_pages is not None:
             statement_context = (
                 (page_record.get("statement"), page_record.get("scope"))
@@ -4933,7 +5020,7 @@ def _pdf_evidence_id_for_fact(fact_id: str) -> str | None:
     the complete candidate ID after ``fact:``. Keep this explicit allowlist
     narrow: arbitrary IDs must not gain provenance from metadata or position.
     """
-    for prefix in ("ingest:", "disclosure:", "note:"):
+    for prefix in ("ingest:", "disclosure:", "note:", "product:"):
         suffix = fact_id[len(prefix):] if fact_id.startswith(prefix) else ""
         if suffix:
             return "fact:" + (suffix if prefix == "ingest:" else fact_id)
@@ -4965,6 +5052,8 @@ def _period_from_interval(start: str, end: str) -> str:
         first, last = date.fromisoformat(start), date.fromisoformat(end)
     except (TypeError, ValueError):
         return ""
+    if first.year != last.year:
+        return "INTERVAL"
     if (first.month, first.day, last.month, last.day) == (1, 1, 6, 30):
         return "H1"
     if (first.month, first.day, last.month, last.day) == (1, 1, 3, 31):
@@ -5109,6 +5198,11 @@ class FinancialIngestionEngine:
         self._parse_cache_memory: dict[str, tuple[list[FinancialFact], list[EvidenceRef]]] = {}
         self._parse_cache_mapping_versions: dict[str, str] = {}
         self._parse_cache_statement_versions: dict[str, str] = {}
+        self._parse_cache_dependencies: dict[str, dict] = {}
+        self._parse_cache_source_identities: dict[str, str] = {}
+        from .financial_sources.cache_layers import ParseCacheRepository, PageObservationStore
+        self._parse_cache_repository = ParseCacheRepository(self._parse_cache_dir)
+        self._page_observations = PageObservationStore(checkpoint_dir or cache_dir)
         self._max_workers = max(1, min(3, int(max_workers)))
         self._parse_timeout_seconds = max(0.1, float(parse_timeout_seconds))
         self._batch_timeout_seconds = max(0.1, min(280.0, float(batch_timeout_seconds)))
@@ -5190,7 +5284,17 @@ class FinancialIngestionEngine:
                 source_identity,
             ), ensure_ascii=False, separators=(",", ":"),
         )
-        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(material.encode("utf-8")).hexdigest()
+        from .financial_sources.cache_layers import source_identity as cache_source_identity
+        self._parse_cache_source_identities[key] = cache_source_identity(
+            [actual_hash, profile, policy, str(company.cik), source_identity])
+        return key
+
+    def _mapping_cache_dependencies(self):
+        from .financial_sources.cache_layers import MappingDependencies
+        return MappingDependencies(_PDF_PARSER_VERSION, _SOURCE_DISCLOSURE_VERSION,
+            STATEMENT_MAPPING_VERSION, FINANCIAL_MAPPING_VERSION, _ROE_ROW_MAPPING_VERSION,
+            self._compatibility_rules.semantic_fingerprint(), _PDF_TAXONOMY_VERSION + "/" + _PDF_CACHE_POLICY_VERSION).to_dict()
 
     def pending_row_mappings(self, company: Company, filings: Sequence[FilingDocument]) -> frozenset[str]:
         """Expose document-local mapping debt before an active-cache shortcut.
@@ -5206,7 +5310,7 @@ class FinancialIngestionEngine:
                 continue
             key = self._parse_cache_key(filing.local_path, company, filing, filing.content_hash)
             cached_memory = self._parse_cache_memory.get(key)
-            if (cached_memory is not None and _cost_mapping_recompile_needed(
+            if (cached_memory is not None and _financial_mapping_recompile_needed(
                     cached_memory[0], self._parse_cache_mapping_versions.get(key), cached_memory[1])):
                 pending.add(filing.accession_number)
             if (cached_memory is not None
@@ -5216,7 +5320,12 @@ class FinancialIngestionEngine:
             if self._parse_cache_dir is None:
                 continue
             try:
-                payload = json.loads((self._parse_cache_dir / f"{key}.json").read_text(encoding="utf-8"))
+                payload = self._parse_cache_repository.load(key, self._parse_cache_source_identities.get(key, ""))
+                if payload is None:
+                    continue
+                if (payload.get("cache_dependencies") != self._mapping_cache_dependencies()
+                        and (payload.get("cache_dependencies") is not None or not payload.get("facts"))):
+                    pending.add(filing.accession_number)
                 if needs_statement_remap(payload):
                     pending.add(filing.accession_number)
                 if (payload.get("parser_version") == _PDF_PARSER_VERSION
@@ -5226,7 +5335,7 @@ class FinancialIngestionEngine:
                         for item in payload.get("facts", ()))):
                     pending.add(filing.accession_number)
                 if (payload.get("parser_version") == _PDF_PARSER_VERSION
-                        and _cost_mapping_recompile_needed(
+                        and _financial_mapping_recompile_needed(
                             payload.get("facts", ()), payload.get("financial_mapping_version"), payload.get("evidence", ()))):
                     pending.add(filing.accession_number)
             except (OSError, ValueError, TypeError, AttributeError):
@@ -5238,19 +5347,28 @@ class FinancialIngestionEngine:
     ) -> tuple[list[FinancialFact], list[EvidenceRef]] | None:
         cached = self._parse_cache_memory.get(key)
         if cached is not None:
+            if self._parse_cache_dependencies.get(key) != self._mapping_cache_dependencies():
+                return None
             if (self._parse_cache_statement_versions.get(key) != STATEMENT_MAPPING_VERSION
                     and statement_mapping_affected(*cached)):
                 return None
-            if _cost_mapping_recompile_needed(
+            if _financial_mapping_recompile_needed(
                 cached[0], self._parse_cache_mapping_versions.get(key), cached[1],
             ):
                 return None
             return ([replace(item) for item in cached[0]], [replace(item) for item in cached[1]])
         if self._parse_cache_dir is None:
             return None
-        cache_path = self._parse_cache_dir / f"{key}.json"
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            payload = self._parse_cache_repository.load(key, self._parse_cache_source_identities.get(key, ""))
+            if payload is None:
+                return None
+            dependency = payload.get("cache_dependencies")
+            if dependency is not None and dependency != self._mapping_cache_dependencies():
+                return None
+            if dependency is None and not payload.get("facts"):
+                # Legacy empty results have no complete dependency proof.
+                return None
             if needs_statement_remap(payload):
                 return None
             # The digest key prevents ordinary v3/v4 collisions, while this
@@ -5261,7 +5379,7 @@ class FinancialIngestionEngine:
                     or payload.get("disclosure_version") != _SOURCE_DISCLOSURE_VERSION):
                 return None
             cached_fact_rows = payload["facts"]
-            if _cost_mapping_recompile_needed(
+            if _financial_mapping_recompile_needed(
                 cached_fact_rows, payload.get("financial_mapping_version"), payload.get("evidence", ()),
             ):
                 return None
@@ -5281,7 +5399,8 @@ class FinancialIngestionEngine:
                 return None
             facts = [FinancialFact(**item) for item in cached_fact_rows]
             refs = [EvidenceRef(**item) for item in payload["evidence"]]
-            if any(item.parser_version not in {_PDF_PARSER_VERSION, DISCLOSURE_VERSION, *NOTE_DISCLOSURE_VERSIONS} for item in facts):
+            if any(item.parser_version not in {_PDF_PARSER_VERSION, DISCLOSURE_VERSION,
+                    PRODUCT_DISCLOSURE_VERSION, *NOTE_DISCLOSURE_VERSIONS} for item in facts):
                 return None
             observations = payload.get("document_execution", {})
             if not isinstance(observations, dict):
@@ -5295,6 +5414,7 @@ class FinancialIngestionEngine:
         self._parse_cache_memory[key] = (facts, refs)
         self._parse_cache_mapping_versions[key] = str(payload.get("financial_mapping_version", ""))
         self._parse_cache_statement_versions[key] = str(payload.get("statement_mapping_version", ""))
+        self._parse_cache_dependencies[key] = self._mapping_cache_dependencies()
         return ([replace(item) for item in facts], [replace(item) for item in refs])
 
     def _store_parse_cache(
@@ -5314,10 +5434,11 @@ class FinancialIngestionEngine:
         self._parse_cache_memory[key] = (safe_facts, safe_refs)
         self._parse_cache_mapping_versions[key] = FINANCIAL_MAPPING_VERSION
         self._parse_cache_statement_versions[key] = STATEMENT_MAPPING_VERSION
+        self._parse_cache_dependencies[key] = self._mapping_cache_dependencies()
         if self._parse_cache_dir is None:
             return
-        payload = json.dumps(
-            {
+        payload = {
+                "cache_dependencies": self._mapping_cache_dependencies(),
                 "parser_version": _PDF_PARSER_VERSION,
                 "disclosure_version": _SOURCE_DISCLOSURE_VERSION,
                 "roe_row_mapping_version": _ROE_ROW_MAPPING_VERSION,
@@ -5328,31 +5449,8 @@ class FinancialIngestionEngine:
                 "document_execution": {document_id: self._document_execution[document_id]
                     for document_id in sorted({ref.document_id for ref in safe_refs})
                     if document_id in self._document_execution},
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        self._parse_cache_dir.mkdir(parents=True, exist_ok=True)
-        destination = self._parse_cache_dir / f"{key}.json"
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb", prefix=f".{key}-", suffix=".tmp",
-                dir=self._parse_cache_dir, delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, destination)
-            temporary = None
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            }
+        self._parse_cache_repository.save(key, payload, self._parse_cache_source_identities.get(key, ""))
 
     def parse_local_pdf_resumable(
         self,
@@ -5530,6 +5628,9 @@ class FinancialIngestionEngine:
                         # namespace, including continuation context, instead
                         # of inferring that dependency from extracted facts.
                         STATEMENT_MAPPING_VERSION,
+                        FINANCIAL_MAPPING_VERSION,
+                        _ROE_ROW_MAPPING_VERSION,
+                        _PDF_CACHE_POLICY_VERSION,
                     )
                 ).encode("utf-8")
             ).hexdigest(),
@@ -5995,7 +6096,17 @@ class FinancialIngestionEngine:
                     page_text = (page.extract_text() or '') if words else ''
                 if not words:
                     continue
-                rows = _positioned_pdf_rows(words)
+                observed_rows = self._page_observations.load(filing.content_hash, page_number, words)
+                if observed_rows is None:
+                    rows = _positioned_pdf_rows(words)
+                    try:
+                        self._page_observations.save(filing.content_hash, page_number, words,
+                            [asdict(row) for row in rows])
+                    except OSError:
+                        pass  # Optional observation cache does not grant trust.
+                else:
+                    rows = tuple(PdfRowAST(tuple(PdfCellAST(**cell) for cell in row["cells"]),
+                        row["top"], tuple(row["bbox"])) for row in observed_rows)
                 if rows:
                     page_bbox = (min(row.bbox[0] for row in rows), min(row.bbox[1] for row in rows),
                                  max(row.bbox[2] for row in rows), max(row.bbox[3] for row in rows))
@@ -6012,6 +6123,13 @@ class FinancialIngestionEngine:
                         continuation=document_units.note_continuation_for_page(page_number), positioned_rows=rows)
                     disclosure_facts.extend(note_facts)
                     disclosure_refs.extend(note_refs)
+                    prior_text = document_texts[page_number - 2] if document_texts and page_number > 1 else ""
+                    current_text = document_texts[page_number - 1] if document_texts else page_text
+                    product_facts, product_refs = extract_product_candidates(
+                        company, replace(filing, period_end=manifest.period_end, fiscal_period=manifest.fiscal_period),
+                        page_number, current_text, prior_text, page_bbox)
+                    disclosure_facts.extend(product_facts)
+                    disclosure_refs.extend(product_refs)
                 sections = _page_sections(
                     previous, page_text, rows, page_number,
                     "CNY" if document_units.statutory_presentation else company.reporting_currency,
@@ -6064,9 +6182,20 @@ class FinancialIngestionEngine:
                         filing.source_url, "Positioned table / unvalidated observation", f"page:{page_number}",
                         structure, filing.filed_at, filing.content_hash))
                     columns = context.periods or _period_columns(table.rows, rules=rules, source_page=page_number, scope=scope)
+                    if manifest.fiscal_period == "Q3" and statement in {"income_statement", "cash_flow", "comprehensive_income"}:
+                        columns = tuple(column for column in columns if not column.period_start
+                                        or _period_from_interval(column.period_start, column.period_end) == "Q3")
+                    inherited_summary_columns = (
+                        previous.periods
+                        if (section.summary and previous is not None and previous.statement == "summary" and previous.last_page + 1 == page_number and previous.periods)
+                        else ()
+                    )
                     if section.summary and not columns:
-                        columns = _summary_roe_period_columns(table.rows, manifest)
-                    if manifest.fiscal_period in {'FY', 'CY', 'ANNUAL'}:
+                        columns = inherited_summary_columns or _summary_roe_period_columns(table.rows, manifest)
+                    cumulative_title = (statement in {"income_statement", "cash_flow", "comprehensive_income"}
+                        and scope == "consolidated" and any(marker in context.statement_evidence
+                            for marker in ("年初到报告期末", "年初至报告期末", "年初到報告期末", "年初至報告期末")))
+                    if manifest.fiscal_period in {'FY', 'CY', 'ANNUAL'} or cumulative_title:
                         # Explicit paired annual current/prior headers are
                         # real comparative columns, even without year digits.
                         # Keep their original words and geometry; never resolve
@@ -6148,7 +6277,11 @@ class FinancialIngestionEngine:
                         if row.bbox in consumed_visual_rows:
                             continue
                         if summary_page:
-                            columns = _summary_roe_period_columns(table.rows[:row_index], manifest) or columns
+                            above_cols = _summary_roe_period_columns(table.rows[:row_index], manifest)
+                            if above_cols:
+                                columns = above_cols
+                            elif inherited_summary_columns:
+                                columns = inherited_summary_columns
                         if revision_boundary is not None and row_index >= revision_boundary:
                             continue
                         merged_row = _merge_visual_rows(table.rows, row_index, rules)
@@ -6269,7 +6402,17 @@ class FinancialIngestionEngine:
                                 table.rows, row_index, merged_row, attribution,
                             )
                             compact = _row_label_text(merged_row)
+                        if statement == "income_statement" and scope == "consolidated" and row_profit_concept == "parent_net_income":
+                            # A recognized printed allocation is a disclosure
+                            # obligation even if its value/unit cannot be parsed.
+                            # It is NOT a financial fact or a guessed amount.
+                            marker = hashlib.sha256(f"{filing.document_id}|{page_number}|{merged_row.bbox}|{merged_row.text}".encode()).hexdigest()[:24]
+                            normalization_refs.append(EvidenceRef(
+                                "disclosed-optional:parent_net_income:" + marker, filing.document_id,
+                                filing.source_url, "disclosed_optional:parent_net_income", f"page:{page_number}",
+                                merged_row.text, filing.filed_at, filing.content_hash, merged_row.bbox))
                         allocation_concept = capital_allocation_payment_concept(compact)
+                        row_cost_concept = cost_row_concept(compact)
                         for concept, labels in section_labels.items():
                             if concept == "reported_roe_excluding_nonrecurring":
                                 # This distinct concept is represented by the
@@ -6281,6 +6424,8 @@ class FinancialIngestionEngine:
                                 # ordinary ROE ratio/period binding contract.
                                 continue
                             if concept in {"interest_revenue", "finance_interest_income"} and concept != interest_concept:
+                                continue
+                            if concept in {"cost_of_revenue", "total_operating_cost"} and concept != row_cost_concept:
                                 continue
                             if concept == "capital_expenditure" and has_distinct_capital_payment_label(compact):
                                 continue
@@ -6420,10 +6565,12 @@ class FinancialIngestionEngine:
                                     and any("\u4e00" <= char <= "\u9fff" for char in prefix[-1:])
                                     and not numbered_prefix
                                     and not roe_prefix
+                                    and not (prefix == "减" and concept in {"cost_of_revenue", "total_operating_cost"}
+                                        and row_cost_concept == concept)
                                     and not (prefix == "其中" and (
                                         concept == "revenue" or (
                                             concept in {"cost_of_revenue", "total_operating_cost"}
-                                            and cost_row_concept(compact) == concept
+                                            and row_cost_concept == concept
                                         )
                                     ))
                                 ):
@@ -6550,7 +6697,7 @@ class FinancialIngestionEngine:
                                     fact_id, filing, excerpt=unit_excerpt, column=selected_column,
                                     page=page_number, currency=str(fact_currency).upper(),
                                     scale=source_scale, scope=section.context.scope,
-                                    document_units=document_units,
+                                    document_units=document_units, statement=statement,
                                 )
                                 if any(ref.evidence_id.startswith("unit:statutory:") for ref in extra_unit_refs):
                                     fact_unit_provenance = "statutory_presentation_basis"
@@ -6593,7 +6740,8 @@ class FinancialIngestionEngine:
                                 accession_number=manifest.accession_number, source_url=manifest.source_url,
                                 scope=scope, entity=company.name, market=company.market,
                                 statement=statement, period_start=period_start,
-                                consolidated_scope=scope, currency=fact_currency or company.reporting_currency,
+                                consolidated_scope=scope,
+                                currency="" if concept == "reported_roe" else (fact_currency or company.reporting_currency),
                                 unit_scale=1.0 if concept == "reported_roe" else fact_multiplier,
                                 unit_provenance=fact_unit_provenance,
                                 revision=manifest.revision,
@@ -6778,7 +6926,7 @@ class FinancialIngestionEngine:
                                             excerpt=comparison_unit_excerpt, column=comparison_column,
                                             page=page_number, currency=str(comparison_currency).upper(),
                                             scale=comparison_scale, scope=section.context.scope,
-                                            document_units=document_units,
+                                            document_units=document_units, statement=statement,
                                         )
                                         try:
                                             comparison_lineage = SourceAmount(
@@ -6805,7 +6953,7 @@ class FinancialIngestionEngine:
                                         fact_id=f"ingest:{comparison_fact_id}",
                                         value=comparison_normalized,
                                         unit=("ratio" if concept == "reported_roe" else comparison_currency),
-                                        currency=comparison_currency,
+                                        currency="" if concept == "reported_roe" else comparison_currency,
                                         unit_scale=1.0 if concept == "reported_roe" else comparison_multiplier,
                                         normalization_lineage=comparison_lineage,
                                         unit_provenance=("statutory_presentation_basis" if any(
@@ -6817,6 +6965,8 @@ class FinancialIngestionEngine:
                                         start_date=comparison_start,
                                         end_date=comparison_end,
                                         period_start=comparison_start,
+                                        revision="restated" if _period_revision_rank(comparison_column.header) == 3
+                                        else manifest.revision,
                                         usage_status="comparator",
                                          source_column=comparison_column.header,
                                          raw_text=merged_row.text,

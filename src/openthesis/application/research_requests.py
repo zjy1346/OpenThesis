@@ -10,7 +10,7 @@ from ..providers import ModelConfig
 
 
 MODEL_RESUME_TARGETS = frozenset({
-    "model-stages", "growth", "counter-analysis", "forecast-scenarios", "synthesis",
+    "model-stages", "growth", "counter-analysis", "forecast-scenarios", "synthesis", "independent-review",
 })
 
 
@@ -82,6 +82,8 @@ class ResearchResumeRequest:
             raise ValueError("RESEARCH_LOCAL_REVALIDATION_INVALID")
         if type(self.budget_only) is not bool or self.budget_only and (self.local_only or self.manual_authorization_id):
             raise ValueError("RESEARCH_BUDGET_RESUME_INVALID")
+        if self.target == "independent-review" and (self.local_only or self.budget_only or self.manual_authorization_id):
+            raise ValueError("RESEARCH_REVIEW_RESUME_INVALID")
         if not self.model.enabled and not self.local_only:
             raise ValueError("an enabled model is required")
         if not self.run.run_id:

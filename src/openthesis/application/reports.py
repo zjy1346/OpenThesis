@@ -103,10 +103,11 @@ class ReportService:
         ):
             from ..report_document import assemble_report_document
 
+            isolated = kwargs.pop("_snapshot_isolated", False)
             return assemble_report_document(
                 run_id,
-                deepcopy(tuple(artifacts)),
-                continuity=deepcopy(kwargs.get("continuity")),
+                tuple(artifacts) if isolated else deepcopy(tuple(artifacts)),
+                continuity=kwargs.get("continuity") if isolated else deepcopy(kwargs.get("continuity")),
                 language=kwargs.get("language", "zh-CN"),
                 company_name=kwargs.get("company_name", ""),
                 include_technical=kwargs.get("include_technical", False),
@@ -135,6 +136,7 @@ class ReportService:
             company_name=snapshot.company_name,
             include_technical=snapshot.include_technical,
             run_status=snapshot.run_status,
+            _snapshot_isolated=True,
         )
         if document is None:
             markdown, rendered_html = self.render(

@@ -73,7 +73,7 @@ class SafeReportAssembler:
             return "\n\n".join(item for item in (context, marker) if item)
 
         def minimum_markdown(node):
-            minimum = minimum_presentation(node, language)
+            minimum = minimum_presentation(node, language, context_nodes=nodes)
             if minimum["kind"] == "text":
                 return html.escape(minimum["text"])
             def cell(value):
@@ -83,7 +83,7 @@ class SafeReportAssembler:
                 for row in (header, ("---", "---"), *body))
 
         def minimum_html(node):
-            minimum = minimum_presentation(node, language)
+            minimum = minimum_presentation(node, language, context_nodes=nodes)
             if minimum["kind"] == "text":
                 return '<p>' + html.escape(minimum["text"]) + '</p>'
             header, *body = minimum["rows"]

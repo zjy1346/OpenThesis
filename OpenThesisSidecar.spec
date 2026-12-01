@@ -30,7 +30,11 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinterweb", "tkinterweb_tkhtml"],
+    # Supported image input is source-bound PNG/PDF rasterization. Pillow's
+    # optional AVIF codec is not on that path (4.38 MB compressed in 3.4.2).
+    # Exclude the plugin and extension together; retain PNG/JPEG/PDF backends,
+    # NumPy/OpenBLAS, OpenCC dictionaries, HTTPS trust and all their licenses.
+    excludes=["tkinterweb", "tkinterweb_tkhtml", "PIL.AvifImagePlugin", "PIL._avif"],
     noarchive=False,
     optimize=0,
 )

@@ -402,6 +402,10 @@ export function revalidateSavedResearch(runId: string): Promise<ResearchJob> {
   return enqueueRequest("research.revalidate_saved", { run_id: runId });
 }
 
+export function reviewSavedResearch(runId: string): Promise<ResearchJob> {
+  return enqueueRequest("research.review_saved", { run_id: runId });
+}
+
 export function retryResearchFinancials(runId: string): Promise<ResearchJob> {
   return enqueueRequest("research.retry_financials", { run_id: runId });
 }

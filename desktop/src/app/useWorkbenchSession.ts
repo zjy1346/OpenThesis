@@ -12,6 +12,7 @@ import {
   retryResearchGrowth,
   retryResearchStage,
   revalidateSavedResearch,
+  reviewSavedResearch,
   refreshFinancialReport as refreshFinancialReportBackend,
   startResearchFinancialRetry,
   startResearchFinancialRebuild,
@@ -432,6 +433,13 @@ export function useWorkbenchSession(taskViews?: Parameters<typeof useResearchTas
     tasks.acceptJob(await revalidateSavedResearch(report.run_id));
   };
 
+  const reviewSaved = async () => {
+    if (storageMaintenanceRequired.current) return;
+    if (!report) throw new Error("report is unavailable");
+    setError(null);
+    tasks.acceptJob(await reviewSavedResearch(report.run_id));
+  };
+
   const retryFinancials = async () => {
     if (storageMaintenanceRequired.current) return;
     if (!report) throw new Error("report is unavailable");
@@ -489,6 +497,7 @@ export function useWorkbenchSession(taskViews?: Parameters<typeof useResearchTas
     retryGrowth,
     retryRecoveryStage,
     revalidateSaved,
+    reviewSaved,
     retryFinancials,
     rebuildFinancials,
     refreshFinancialReport,

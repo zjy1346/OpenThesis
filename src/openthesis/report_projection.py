@@ -8,6 +8,7 @@ from typing import Any
 from .financials import format_money
 from .i18n import EN, ZH_HANT, normalize_language
 from .research_response import ROOT_METADATA_FIELDS, response_parts
+from .research_content_semantics import metadata_field, normalize_content_aliases
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,8 +23,19 @@ _INTERNAL_FIELDS = frozenset(
     {
         "agent",
         "evidence_ids",
+        "assigned_evidence_ids",
+        "input_evidence_ids",
+        "input_fact_ids",
         "supporting_evidence_ids",
         "contradicting_evidence_ids",
+        "source_evidence_ids",
+        "classification_evidence_ids",
+        "analysis_source_id",
+        "analysis_id",
+        "analysis_ids",
+        "analysis_refs",
+        "source_ids",
+        "fact_ids",
         "unknown_evidence_ids",
         "target_opportunity_ids",
         "opportunity_id",
@@ -32,6 +44,9 @@ _INTERNAL_FIELDS = frozenset(
         "role",
         "research_complete",
         "cross_section_synthesis_status",
+        "section_ids",
+        "policy_version",
+        "schema",
     }
 )
 
@@ -77,6 +92,25 @@ _REPORT_FIELDS = frozenset(
 )
 
 _FIELD_LABELS: dict[str, tuple[str, str]] = {
+    "concept": ("财务概念", "Financial concept"),
+    "fiscal_year": ("财年", "Fiscal year"), "fiscal_period": ("报告期间", "Reporting period"),
+    "end_date": ("期间截止日", "Period end"), "scope": ("报表口径", "Statement scope"),
+    "entity": ("报告主体", "Reporting entity"), "market": ("市场", "Market"),
+    "numerator": ("分子", "Numerator"), "denominator": ("分母", "Denominator"),
+    "previous": ("比较期间", "Comparative period"), "formula": ("计算公式", "Calculation"),
+    "inputs": ("计算依据", "Calculation inputs"), "detail": ("详细分析", "Detailed analysis"),
+    "capital_expenditure": ("资本开支", "Capital expenditure"),
+    "operating_cash_flow": ("经营现金流", "Operating cash flow"),
+    "base_fcf_period": ("现金流基期", "Cash-flow base period"),
+    "base_free_cash_flow": ("基期自由现金流", "Base free cash flow"),
+    "cash_flow_basis": ("现金流口径", "Cash-flow basis"),
+    "liquidity_inventory_and_liabilities": ("流动性、存货与负债", "Liquidity, inventory and liabilities"),
+    "revenue_mix_and_channels": ("收入结构与渠道", "Revenue mix and channels"),
+    "moat_durability_and_erosion_vectors": ("竞争优势持续性与侵蚀因素", "Moat durability and erosion factors"),
+    "key_counterarguments": ("主要反方观点", "Key counterarguments"),
+    "reporting_framework": ("报告依据", "Reporting framework"),
+    "scenario_and_epistemic_discipline": ("情景假设与认知边界", "Scenario assumptions and knowledge limits"),
+    "valuation_policy": ("估值方法与边界", "Valuation methodology and limits"),
     "fcf_growth": ("自由现金流增速", "FCF Growth"),
     "implied_fcf_growth": ("隐含自由现金流增速", "Implied FCF Growth"),
     "equity_value": ("权益价值", "Equity Value"),
@@ -169,8 +203,55 @@ _FIELD_LABELS: dict[str, tuple[str, str]] = {
     "unknowns": ("信息缺口", "Information Gaps"),
     "revenue_cagr_range": ("营收复合增速区间", "Revenue CAGR Range"),
     "operating_margin_range": ("营业利润率区间", "Operating Margin Range"),
+    "scenario_eligibility": ("情景适用性", "Scenario Eligibility"),
+    "evidence_grade": ("证据等级", "Evidence Grade"),
+    "evidence_grade_gate": ("证据等级门禁", "Evidence Grade Gate"),
+    "dependency_gaps": ("依赖信息缺口", "Dependency Gaps"),
+    "dependency_gap": ("依赖缺口", "Dependency Gap"),
+    "missing_inputs_and_gaps": ("缺失输入与缺口", "Missing Inputs and Gaps"),
+    "market_as_of": ("市场数据截止日", "Market Data As Of"),
+    "cash_flow_and_working_capital_quality": ("现金流与营运资金质量", "Cash Flow and Working Capital Quality"),
+    "probability_sum": ("概率合计", "Probability Sum"),
+    "forecast_horizon_years": ("预测期（年）", "Forecast Horizon (Years)"),
+    "focus_scope": ("研究聚焦范围", "Focus Scope"),
+    "base_fcf_filed_at": ("基期现金流披露日期", "Base FCF Filing Date"),
+    "core_judgment": ("核心判断", "Core Judgment"),
+    "assumptions_and_forecasts": ("假设与情景预测", "Assumptions and Forecasts"),
+    "governance_and_related_party_oversight": ("公司治理与关联交易监督", "Governance and Related-Party Oversight"),
+    "assumption_status": ("假设状态", "Assumption Status"),
+    "per_share_status": ("每股指标状态", "Per-Share Status"),
+    "implied_growth": ("隐含增速", "Implied Growth"),
+    "implied_revenue_growth": ("隐含营收增速", "Implied Revenue Growth"),
+    "required_growth": ("要求增速", "Required Growth"),
+    "required_return": ("要求回报率", "Required Return"),
+    "expected_return": ("预期回报率", "Expected Return"),
+    "margin_of_safety": ("安全边际", "Margin of Safety"),
+    "wacc": ("加权平均资本成本（WACC）", "WACC"),
+    "trigger": ("触发条件", "Trigger"),
+    "status": ("状态", "Status"),
+    "price": ("股价", "Price"),
+    "valuation": ("估值", "Valuation"),
+    "valuation_range": ("估值区间", "Valuation Range"),
+    "market_cap": ("总市值", "Market Cap"),
+    "enterprise_value": ("企业价值", "Enterprise Value"),
+    "current_price": ("当前股价", "Current Price"),
+    "share_price": ("股价", "Share Price"),
+    "as_of": ("统计截至日", "As Of"),
+    "facts": ("事实依据", "Facts"),
+    "calculations": ("计算依据", "Calculations"),
+    "inferences": ("推论依据", "Inferences"),
 }
 _FIELD_LABELS_HANT = {
+    "concept": "財務概念", "fiscal_year": "財年", "fiscal_period": "報告期間",
+    "end_date": "期間截止日", "scope": "報表口徑", "entity": "報告主體", "market": "市場",
+    "numerator": "分子", "denominator": "分母", "previous": "比較期間", "formula": "計算公式",
+    "inputs": "計算依據", "detail": "詳細分析", "capital_expenditure": "資本開支",
+    "operating_cash_flow": "經營現金流", "base_fcf_period": "現金流基期",
+    "base_free_cash_flow": "基期自由現金流", "cash_flow_basis": "現金流口徑",
+    "liquidity_inventory_and_liabilities": "流動性、存貨與負債", "revenue_mix_and_channels": "收入結構與渠道",
+    "moat_durability_and_erosion_vectors": "競爭優勢持續性與侵蝕因素", "key_counterarguments": "主要反方觀點",
+    "reporting_framework": "報告依據", "scenario_and_epistemic_discipline": "情景假設與認知邊界",
+    "valuation_policy": "估值方法與邊界",
     "fcf_growth": "自由現金流增速", "implied_fcf_growth": "隱含自由現金流增速",
     "equity_value": "權益價值", "equity_market_value": "權益市值", "currency": "幣種",
     "discount_rate": "折現率", "terminal_growth": "終值增長率", "terminal_growth_rate": "終值增長率",
@@ -211,9 +292,48 @@ _FIELD_LABELS_HANT = {
     "condition": "失效條件", "indicator": "指標", "metric": "指標", "question": "待解問題",
     "revenue_cagr_range": "營收複合增速區間",
     "operating_margin_range": "營業利潤率區間",
+    "scenario_eligibility": "情境適用性",
+    "evidence_grade": "證據等級",
+    "evidence_grade_gate": "證據等級門檻",
+    "dependency_gaps": "依賴資訊缺口",
+    "dependency_gap": "依賴缺口",
+    "missing_inputs_and_gaps": "缺失輸入與缺口",
+    "market_as_of": "市場資料截止日",
+    "cash_flow_and_working_capital_quality": "現金流與營運資金品質",
+    "probability_sum": "機率合計",
+    "forecast_horizon_years": "預測期（年）",
+    "focus_scope": "研究聚焦範圍",
+    "base_fcf_filed_at": "基期現金流揭露日期",
+    "core_judgment": "核心判斷",
+    "assumptions_and_forecasts": "假設與情境預測",
+    "governance_and_related_party_oversight": "公司治理與關係人交易監督",
+    "assumption_status": "假設狀態",
+    "per_share_status": "每股指標狀態",
+    "implied_growth": "隱含增速",
+    "implied_revenue_growth": "隱含營收增速",
+    "required_growth": "要求增速",
+    "required_return": "要求報酬率",
+    "expected_return": "預期報酬率",
+    "margin_of_safety": "安全邊際",
+    "wacc": "加權平均資本成本（WACC）",
+    "trigger": "觸發條件",
+    "status": "狀態",
+    "price": "股價",
+    "valuation": "估值",
+    "valuation_range": "估值區間",
+    "market_cap": "總市值",
+    "enterprise_value": "企業價值",
+    "current_price": "目前股價",
+    "share_price": "股價",
+    "as_of": "統計截至日",
+    "facts": "事實依據",
+    "calculations": "計算依據",
+    "inferences": "推論依據",
 }
 
 _DISPLAY_VALUES_ZH = {
+    "conditional_policy_grid_not_a_forecast_or_market_price": "条件假设下的敏感性分析，不是预测或市场报价",
+    "not_computed_requires_verified_share_count": "尚未计算：需要已核验的股数",
     "calculation": "计算",
     "assumption": "假设",
     "forecast": "预测",
@@ -238,6 +358,8 @@ _DISPLAY_VALUES_ZH = {
 }
 
 _DISPLAY_VALUES_EN = {
+    "conditional_policy_grid_not_a_forecast_or_market_price": "Conditional sensitivity analysis, not a forecast or market quotation",
+    "not_computed_requires_verified_share_count": "Not calculated: verified share count required",
     "calculation": "Calculation",
     "assumption": "Assumption",
     "forecast": "Forecast",
@@ -269,6 +391,8 @@ _DISPLAY_VALUES_ZH.update({"high": "高", "medium": "中", "low": "低"})
 
 _DISPLAY_VALUES_HANT = {
     **_DISPLAY_VALUES_ZH,
+    "conditional_policy_grid_not_a_forecast_or_market_price": "條件假設下的敏感性分析，不是預測或市場報價",
+    "not_computed_requires_verified_share_count": "尚未計算：需要已核驗的股數",
     "calculation": "計算",
     "assumption": "假設",
     "forecast": "預測",
@@ -298,11 +422,15 @@ _DISPLAY_VALUES_HANT = {
 
 _INTERNAL_ID_RE = re.compile(
     r"(?i)(?:fact|evidence|filing|artifact|run|observation):[A-Za-z0-9_.:/-]+|"
-    r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b"
+    r"\banalysis:[0-9a-f]{8,64}\b|"
+    r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b|"
+    r"(?<![A-Za-z0-9_])@[EF]\d+(?![A-Za-z0-9_])"
 )
 _INTERNAL_ID_TOKEN_RE = re.compile(
     r"(?i)(?:fact|evidence|filing|artifact|run|observation):[A-Za-z0-9_.:/-]+|"
-    r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b"
+    r"\banalysis:[0-9a-f]{8,64}\b|"
+    r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b|"
+    r"(?<![A-Za-z0-9_])@[EF]\d+(?![A-Za-z0-9_])"
 )
 _PROTOCOL_VALUE_FIELDS = {
     "kind": {"fact", "calculation", "inference", "assumption", "forecast", "risk", "unknown", "opinion"},
@@ -374,6 +502,10 @@ _REQUIRED_QUALITATIVE_SECTIONS = (
     "unresolved_questions",
 )
 _MISSING = object()
+_EXTENSION_PROSE_FIELDS = frozenset({
+    "mechanism", "analysis", "explanation", "detail", "summary", "reason", "description",
+    "evidence_basis", "limitations", "assumptions", "context", "findings",
+})
 
 
 def _safe_extension_field(name: str, allowed: Any = None, *, root: bool = False) -> bool:
@@ -381,8 +513,9 @@ def _safe_extension_field(name: str, allowed: Any = None, *, root: bool = False)
     if (not name.strip()
             or normalized.startswith("_")
             or normalized in _INTERNAL_FIELDS
-            or normalized in ROOT_METADATA_FIELDS
-            or (root and normalized in _REPORT_FIELDS.union(_FIELD_LABELS))
+            or metadata_field(normalized)
+            or (root and normalized in _REPORT_FIELDS.union(_FIELD_LABELS)
+                and (allowed is None or normalized not in _EXTENSION_PROSE_FIELDS))
             or (root and allowed is not None and name in allowed)
             or _EXTENSION_SECRET_FIELD_RE.search(name)):
         return False
@@ -421,6 +554,9 @@ def _extension_omissions(
         for key, child in value.items():
             name = str(key)
             if not _safe_extension_field(name):
+                if (metadata_field(name) and name not in ROOT_METADATA_FIELDS
+                        and not name.startswith("_") and not _EXTENSION_SECRET_FIELD_RE.search(name)):
+                    omitted.append(f"{path}.{name}" if path else name)
                 continue
             child_path = f"{path}.{name}" if path else name
             omitted.extend(_extension_omissions(
@@ -625,7 +761,10 @@ def _project_scalar(
         # Removing a private citation token can leave only its punctuation
         # inside the surrounding parentheses, e.g. ``(filing:id, )``.
         cleaned = re.sub(r"[\(（]\s*[,，;；、]*\s*[\)）]", "", cleaned)
-        return cleaned or _MISSING
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        if not cleaned or re.fullmatch(r"[,，;；、.。:：\s-]+", cleaned):
+            return _MISSING
+        return cleaned
     return value
 
 
@@ -735,6 +874,8 @@ def _project_value(
                 field_name = str(name)
                 if not _safe_extension_field(field_name, allowed, root=True):
                     continue
+                if metadata_field(field_name):
+                    continue
                 if not isinstance(child, (str, dict, list, tuple)):
                     continue
                 extensions.extend(
@@ -827,6 +968,8 @@ def project_report_value(
     available_evidence: set[str] | None = None,
 ) -> Any:
     """Return a presentation-safe view without mutating stored research artifacts."""
+    if not include_technical:
+        value = normalize_content_aliases(value, claim=section == "claims")
 
     if not include_technical:
         drift = project_report_diagnostics(value)
@@ -867,6 +1010,7 @@ _PERCENT_FIELDS = frozenset(
 _PERCENT_RANGE_FIELDS = frozenset(
     {"probability_range", "revenue_cagr_range", "operating_margin_range"}
 )
+MONEY_FIELDS = frozenset({"equity_value", "equity_market_value", "market_cap", "enterprise_value"})
 
 
 def format_report_semantic_value(value: Any, field: str | None, currency: str | None = None) -> str | None:
@@ -889,7 +1033,7 @@ def format_report_semantic_value(value: Any, field: str | None, currency: str | 
                 return f"{left}–{right}"
     if normalized_field in _PERCENT_FIELDS:
         return percentage(value)
-    if (normalized_field in {"equity_value", "equity_market_value", "market_cap", "enterprise_value"}
+    if (normalized_field in MONEY_FIELDS
             and isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)
             and not isinstance(value, bool) and isinstance(value, (int, float))
             and math.isfinite(value)):
@@ -905,7 +1049,7 @@ def normalize_report_sections(value: Any, language: str) -> dict[str, Any]:
     valid synthesis cannot silently erase whole report areas.
     """
 
-    report = dict(value) if isinstance(value, dict) else {}
+    report = normalize_content_aliases(value) if isinstance(value, dict) else {}
     if value not in (None, "") and not isinstance(value, dict):
         report["executive_summary"] = value
     narrative = report.pop("narrative", None)
@@ -1057,6 +1201,27 @@ def project_report_diagnostics(value: Any, *, include_technical: bool = False) -
 
 def report_display_value(value: str, language: str) -> str:
     locale = normalize_language(language)
+    # Translate only host protocol paths, not the financial sentence around
+    # them. The original proof body remains immutable in its saved artifact.
+    names = {"growth_opportunities": ("增长机会研究", "增長機會研究", "growth research"),
+        "counter_analysis": ("反方分析", "反方分析", "counter-analysis"),
+        "research_dossier": ("已完成的基础研究", "已完成的基礎研究", "completed base research"),
+        "forecast": ("经营情景研究", "經營情景研究", "operating-scenario research")}
+    offset = 2 if locale == EN else 1 if locale == ZH_HANT else 0
+    value = re.sub(
+        r"(?<![A-Za-z0-9_])prior_artifacts\.(growth_opportunities|counter_analysis|research_dossier|forecast)(?![A-Za-z0-9_])",
+        lambda match: names[match[1]][offset],
+        value,
+    )
+    value = re.sub(
+        r"(?<![A-Za-z0-9_])prior_artifacts\.base_analyses(?:\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_])",
+        names["research_dossier"][offset],
+        value,
+    )
+    value = re.sub(r"(?<![A-Za-z0-9_])@[EF]\d+(?![A-Za-z0-9_])", "", value)
+    value = re.sub(r"(?i)\[\s*analysis:[0-9a-f]{8,64}\s*\]|\banalysis:[0-9a-f]{8,64}\b", "", value)
+    value = re.sub(r"[\(（]\s*[,，;；、]*\s*[\)）]", "", value)
+    value = re.sub(r"[ \t]{2,}", " ", value).strip()
     if locale == EN:
         return _DISPLAY_VALUES_EN.get(value.casefold().strip(), value)
     if locale == ZH_HANT:

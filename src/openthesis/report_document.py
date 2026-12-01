@@ -74,6 +74,71 @@ class ReportNode:
     verification_note_id: str = ""
 
 
+def _financial_conflict_nodes(verification, evidence, locale):
+    from .report_projection import report_field_label
+    from .research import _claim_matches_financial_evidence
+
+    def amount(value, unit):
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation:
+            return None
+        if not number.is_finite():
+            return None
+        ratio = unit in {"ratio", "pure"}
+        if ratio:
+            sign, digits, exponent = number.as_tuple()
+            number = Decimal((sign, digits, exponent + 2))
+        text = format(number, ",f") if -20 <= number.adjusted() <= 30 else str(number)
+        if "." in text and "E" not in text:
+            text = text.rstrip("0").rstrip(".")
+        return text + ("%" if ratio else f" {unit}")
+
+    records = {item["evidence_id"]: item for item in evidence
+               if item.get("evidence_id") and item.get("kind") == "financial_fact"}
+    rows = verification.get("claim_verifications")
+    nodes, seen = [], set()
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("state") != "contradicted" or row.get("issue_code") not in {
+            "CLAIM_VALUE_CONFLICT", "CLAIM_EVIDENCE_AMBIGUOUS",
+        }:
+            continue
+        claim = row.get("normalized_claim")
+        if not isinstance(claim, dict) or not claim.get("concept") or claim.get("value") is None:
+            continue
+        identity = {key: claim[key] for key in ("concept", "company_cik", "scope", "consolidated_scope",
+            "end_date", "start_date", "fiscal_year", "fiscal_period", "unit", "currency", "dimensions")
+            if claim.get(key) not in (None, "")}
+        refs = row.get("evidence_ids")
+        for ref in refs if isinstance(refs, list) else ():
+            record = records.get(ref) if isinstance(ref, str) else None
+            if not record or not _claim_matches_financial_evidence(identity, record):
+                continue
+            unit = str(record.get("currency") or record.get("unit") or "")
+            if re.fullmatch(r"(?:[A-Z]{3}|ratio|pure|shares|percent|%)", unit) is None:
+                continue
+            stated, sourced = amount(claim["value"], unit), amount(record.get("value"), unit)
+            key = (ref, stated, sourced)
+            if not stated or not sourced or stated == sourced or key in seen:
+                continue
+            seen.add(key)
+            label = report_field_label(claim["concept"], locale)
+            row_label = record.get("reported_concept")
+            page = record.get("source_page")
+            if locale == EN:
+                text = f"{label} · Research claim {stated} · Disclosed {sourced}"
+                text += f" · Page {page}" if type(page) is int else ""
+            else:
+                chinese = "研究結論" if locale == ZH_HANT else "研究结论"
+                text = f"{label} · {chinese} {stated} · 披露 {sourced}"
+                text += f" · 第 {page} 页" if type(page) is int and locale != ZH_HANT else (
+                    f" · 第 {page} 頁" if type(page) is int else "")
+            if isinstance(row_label, str) and row_label.strip():
+                text += " · " + " ".join(row_label.split())
+            nodes.append(ReportNode("list_item", text, role="notice", source_ids=(ref,)))
+    return nodes
+
+
 @dataclass(frozen=True, slots=True)
 class SectionBlock:
     section_id: str
@@ -171,6 +236,7 @@ class ReadinessView:
     issues: tuple[str, ...] = ()
     recovery_action: str = ""
     coverage: dict[str, Any] | None = None
+    origin: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -184,6 +250,8 @@ class ReadinessView:
         }
         if self.coverage is not None:
             result["coverage"] = copy.deepcopy(self.coverage)
+        if self.origin:
+            result["origin"] = self.origin
         return result
 
 
@@ -200,6 +268,14 @@ class ReportDocument:
     delivery_diagnostics: tuple[DeliveryDiagnostic, ...]
     run_digest: RunDigest
     include_technical: bool = False
+    research_intensity: str = ""
+    independent_review: dict[str, Any] | None = None
+
+
+READING_DETAILS_SECTIONS = frozenset({
+    "evidence-sources", "verification-results", "verification-summary", "research-process",
+    "technical-details", "source-corrections",
+})
 
 
 def _adapt_nested_expectation_narrative(artifacts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -210,14 +286,33 @@ def _adapt_nested_expectation_narrative(artifacts: Sequence[dict[str, Any]]) -> 
     unlike arbitrary nested protocol strings; copy and normalize only these
     known paths for the read-only presentation adapter.
     """
-    adapted = copy.deepcopy(list(artifacts))
-    target = next((item for item in reversed(adapted) if item.get("artifact_type") == "research-report"), None)
+    adapted = list(artifacts)
+    target_idx = next(
+        (index for index in range(len(adapted) - 1, -1, -1) if adapted[index].get("artifact_type") == "research-report"),
+        None,
+    )
+    if target_idx is None:
+        return adapted
+    target = adapted[target_idx]
     content = target.get("content") if isinstance(target, dict) else None
     report = content.get("report") if isinstance(content, dict) else None
     expectations = report.get("implied_expectations") if isinstance(report, dict) else None
     scenarios = expectations.get("scenarios") if isinstance(expectations, dict) else None
     if not isinstance(scenarios, dict):
         return adapted
+    needs_adapt = any(
+        scenario_name in {"base", "bear", "bull"}
+        and isinstance(scenario, dict)
+        and isinstance(scenario.get("analysis"), dict)
+        and any(isinstance(scenario["analysis"].get(key), str) and scenario["analysis"].get(key).strip()
+                for key in ("revenue_path", "evidence_basis"))
+        for scenario_name, scenario in scenarios.items()
+    )
+    if not needs_adapt:
+        return adapted
+    adapted[target_idx] = copy.deepcopy(target)
+    target = adapted[target_idx]
+    scenarios = target["content"]["report"]["implied_expectations"]["scenarios"]
     for scenario_name, scenario in scenarios.items():
         if scenario_name not in {"base", "bear", "bull"} or not isinstance(scenario, dict):
             continue
@@ -331,18 +426,21 @@ def _scalar_text(value: Any, key: str | None, language: str) -> str:
 
 
 def _semantic_nodes(value: Any, language: str, *, depth: int = 0, field: str | None = None) -> list[ReportNode]:
-    from .report_projection import report_field_label
+    from .report_projection import _INTERNAL_FIELDS, report_field_label
 
     if value is None or value == "":
         return []
     if isinstance(value, str):
-        return [ReportNode("paragraph" if depth == 0 else "list_item", _scalar_text(value, field, language))]
+        rendered = _scalar_text(value, field, language)
+        if not rendered.strip():
+            return []
+        return [ReportNode("paragraph" if depth == 0 else "list_item", rendered)]
     if isinstance(value, (int, float, bool)):
         return [ReportNode("list_item", _scalar_text(value, field, language))]
     if isinstance(value, dict):
         nodes: list[ReportNode] = []
         for key, child in value.items():
-            if str(key).startswith("_") or child in (None, "", [], {}):
+            if str(key).startswith("_") or str(key) in _INTERNAL_FIELDS or child in (None, "", [], {}):
                 continue
             if key == "evidence_count" and child == 0:
                 continue
@@ -354,7 +452,9 @@ def _semantic_nodes(value: Any, language: str, *, depth: int = 0, field: str | N
                 nodes.append(ReportNode("heading", label, level=min(5, 3 + depth)))
                 nodes.extend(_semantic_nodes(child, language, depth=depth + 1, field=str(key)))
             else:
-                nodes.append(ReportNode("list_item", f"**{label}:** {_scalar_text(child, str(key), language)}"))
+                rendered = _scalar_text(child, str(key), language)
+                if rendered.strip():
+                    nodes.append(ReportNode("list_item", f"**{label}:** {rendered}"))
         return nodes
     if isinstance(value, (list, tuple)):
         from .report_projection import format_report_semantic_value
@@ -497,6 +597,8 @@ def _typed_section_nodes(section: str, value: Any, language: str) -> tuple[Repor
                 return []
             return [ReportNode("heading", label, level=min(5, 3 + depth)), *nested]
         rendered = _scalar_text(item, field, language)
+        if not rendered.strip():
+            return []
         if field == "title":
             return [ReportNode("heading", rendered, level=min(5, 3 + depth))]
         if depth == 0 and field in _UNLABELED_PROSE_FIELDS:
@@ -675,7 +777,7 @@ def _section_is_substantive(section_id: str, nodes: Sequence[ReportNode]) -> boo
 
 
 def _node_is_substantive(node: ReportNode) -> bool:
-    if node.role not in {"analysis", "verified_analysis", "assumption", "fact_table"}:
+    if node.role not in {"analysis", "verified_analysis", "analysis_hypothesis", "assumption", "fact_table"}:
         return False
     if node.materiality != "material":
         return False
@@ -937,7 +1039,7 @@ def _comparison_version_nodes(metrics, language, currency):
 
 
 def _financial_nodes(
-    content: dict[str, Any], language: str,
+    content: dict[str, Any], language: str, *, show_comparison_base: bool = False,
 ) -> tuple[tuple[ReportNode, ...], tuple[ReportNode, ...]]:
     metrics = content.get("metrics")
     if not isinstance(metrics, list):
@@ -1083,18 +1185,39 @@ def _financial_nodes(
             interim_periods[id(item)] = period_identity
     if isinstance(raw_interim, list):
         interim_rows: list[tuple[str, ...]] = []
-        interim_concepts = ["revenue", "revenue_growth"]
+        interim_concepts = ["revenue"]
+        if show_comparison_base:
+            interim_concepts.append("prior_revenue")
+            column_labels["prior_revenue"] = ("Prior-year comparable revenue", "上年同期收入基數", "上年同期收入基数")
+        interim_concepts.append("revenue_growth")
         interim_concepts.extend(concept for concept in ("net_income", "parent_net_income")
                                 if any(isinstance(item, dict) and item.get(concept) is not None for item in interim))
         interim_concepts.append("operating_cash_flow")
+        source_fact_rows = {str(row.get("fact_id") or row.get("evidence_id") or "").removeprefix("fact:"): row
+                            for row in content.get("evidence", ())
+                            if isinstance(row, dict) and row.get("kind") == "financial_fact"}
         for item in interim:
             period_identity = interim_periods[id(item)]
             period = f"{period_identity.year} {period_identity.period}"
             growth = item.get("revenue_growth")
+            prior = next((binding for binding in item.get("comparison_bindings", ())
+                          if isinstance(binding, dict) and binding.get("concept") == "revenue"
+                          and binding.get("status") == "available"), {})
+            prior_source = source_fact_rows.get(prior.get("prior_fact_id"), {})
+            if show_comparison_base and not prior_source:
+                growth = None
             interim_cells: list[str] = []
             for concept in interim_concepts:
                 if concept == "revenue_growth":
                     interim_cells.append(format_growth(growth, item.get("revenue_growth_status"), language))
+                    continue
+                if concept == "prior_revenue":
+                    cell, fact = _money_cell("revenue", prior.get("prior_value") if prior_source else None,
+                        {**prior_source, "evidence_ids": [prior_source.get("evidence_id")]},
+                        currency, str(prior.get("prior_end") or ""), language, generations)
+                    interim_cells.append(f"{prior['prior_end']} · {cell}" if fact else cell)
+                    if fact is not None:
+                        interim_money_facts.append(fact)
                     continue
                 metadata = item.get("money_metadata", {})
                 cell, fact = _money_cell(
@@ -1280,28 +1403,6 @@ def _artifact_label(artifact: dict[str, Any], language: str) -> str:
     return labels[1] if language == EN else labels[0]
 
 
-def _process_stage_identity(artifact: dict[str, Any]) -> tuple[str, str] | None:
-    content = artifact.get("content")
-    if not isinstance(content, dict):
-        return None
-    result = content.get("result")
-    result = result if isinstance(result, dict) else {}
-    stage_id = (
-        result.get("stage_id") or content.get("stage_id") or content.get("stage")
-        or content.get("agent_id") or artifact.get("stage_id")
-    )
-    if not isinstance(stage_id, str) or not stage_id.strip():
-        return None
-    validation = result.get("validation")
-    validation = validation if isinstance(validation, dict) else content.get("validation")
-    validation = validation if isinstance(validation, dict) else {}
-    status = (validation.get("state") or result.get("status") or result.get("outcome")
-              or content.get("status") or content.get("outcome") or artifact.get("status"))
-    if not status and isinstance(validation.get("passed"), bool):
-        status = "validation_passed" if validation["passed"] else "validation_failed"
-    return stage_id.strip(), status.strip() if isinstance(status, str) and status.strip() else ""
-
-
 def _process_status_label(status: str, language: str) -> str:
     labels = {
         "completed_verified": ("已核验", "已核驗", "Verified"),
@@ -1352,6 +1453,7 @@ def _stage_section_fallbacks(
     """
     collected: dict[str, list[Any]] = {}
     growth_artifacts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    forecast_body = None
 
     def add(section: str, value: Any) -> None:
         if section not in _REPORT_SECTION_KEYS or value in (None, "", [], {}):
@@ -1400,15 +1502,18 @@ def _stage_section_fallbacks(
             )):
                 add("counterarguments", content)
         elif artifact_type == "forecast-scenarios":
-            add("scenarios", content.get("scenarios", content))
-        elif artifact_type == "deterministic-valuation":
-            add("implied_expectations", content.get("implied_expectations", content))
+            forecast_body = content.get("scenarios", content)
         elif artifact_type == "thesis-snapshot":
             snapshot = content.get("content", content)
             if isinstance(snapshot, dict):
                 for key in _REPORT_SECTION_KEYS:
                     add(key, snapshot.get(key))
 
+    # Compatibility for callers holding an unbound old artifact sequence.
+    # Normal reads already arrive role-selected. Scenario weights are one
+    # alternative set, never concatenated across historical generations.
+    if forecast_body not in (None, "", [], {}):
+        collected["scenarios"] = [forecast_body]
     result: dict[str, Any] = {}
     for key, values in collected.items():
         if key in {"claims", "counterarguments"}:
@@ -1643,7 +1748,7 @@ def assemble_report_document(
     # Keep the public projection seam shared with the legacy entry module so
     # adapters remain independently testable and malformed sections isolate.
     from .reporting import project_report_value
-    from .report_readiness import readiness_for_report_artifact
+    from .report_readiness import missing_research_stages, readiness_for_report_artifact
     from .report_revisions import resolve_report_artifact
 
     adapted_artifacts = _adapt_nested_expectation_narrative(
@@ -1651,7 +1756,7 @@ def assemble_report_document(
     )
     safe_artifacts = tuple(adapted_artifacts)
     trusted_nodes = read_trusted_snapshots(artifacts, run_id=run_id)
-    invalidations = unresolved_content_invalidations(artifacts, run_id=run_id)
+    invalidations = unresolved_content_invalidations(artifacts, run_id=run_id, trusted_nodes=trusted_nodes)
     revoked_sections = invalidated_content_sections(artifacts, run_id=run_id)
     trusted_by_section: dict[str, list[dict[str, Any]]] = {}
     for node in trusted_nodes:
@@ -1671,10 +1776,15 @@ def assemble_report_document(
             trusted_by_section['growth_opportunities'], stage_fallbacks['growth_opportunities'])
     final = resolve_report_artifact(list(safe_artifacts))
     raw_report: Any = {}
+    intensity = ""
+    review = None
     if isinstance(final, dict):
         content = final.get("content")
         if isinstance(content, dict):
             raw_report = content.get("report", content)
+            intensity = str(content.get("research_intensity") or "")
+            if isinstance(content.get("independent_review"), dict):
+                review = content["independent_review"]
     latest_artifacts = {
         str(item.get("artifact_type") or ""): item
         for item in safe_artifacts
@@ -1868,6 +1978,22 @@ def assemble_report_document(
         tuple(value["evidence_ids"]), tuple(value["evidence_locations"]),
         not bool(value["locators"]),
     ) for index, (key, value) in enumerate(grouped.items(), 1))
+    citations = {evidence_id: (source.title, locator)
+                 for source in sources for evidence_id, locator in source.evidence_locations}
+
+    def citation_note(evidence_ids):
+        labels = []
+        for evidence_id in evidence_ids:
+            reference = citations.get(evidence_id)
+            if reference is None:
+                continue
+            title, locator = reference
+            label = f"{title} ({locator})" if locator else title
+            if label not in labels:
+                labels.append(label)
+            if len(labels) >= 2:
+                break
+        return " · ".join(labels)
 
     try:
         readiness_value = readiness_for_report_artifact(
@@ -1885,8 +2011,10 @@ def assemble_report_document(
         issues=tuple(str(item) for item in readiness_value.get("issues", []) if isinstance(item, str)) if isinstance(readiness_value.get("issues", []), (list, tuple)) else (),
         recovery_action=str(readiness_value.get("recovery_action", "")),
         coverage=copy.deepcopy(readiness_value.get("coverage")) if isinstance(readiness_value.get("coverage"), dict) else None,
+        origin=str(readiness_value.get("origin") or ""),
     ) if isinstance(readiness_value, dict) else ReadinessView(
         state="action_required",
+        missing_stages=missing_research_stages(safe_artifacts),
         issues=("research_report_artifact_missing",),
         recovery_action="resume_or_repair_missing_research_stages",
     )
@@ -1897,6 +2025,9 @@ def assemble_report_document(
         "counterarguments", "scenarios", "thesis", "invalidation_conditions",
         "leading_indicators", "unresolved_questions",
     )
+    if intensity == "brief":
+        from .report_readiness import BRIEF_REPORT_SECTIONS
+        qualitative_required = BRIEF_REPORT_SECTIONS
     semantic_missing_sections = tuple(
         key
         for key in qualitative_required
@@ -2069,7 +2200,26 @@ def assemble_report_document(
             if locale == ZH_HANT else
             "尚未生成最终综合报告，以下保留已完成的研究阶段。"
         )
-        add_section("research-status", "Staged research" if locale == EN else "階段性研究" if locale == ZH_HANT else "阶段性研究", (ReportNode("quote", message),))
+        status_nodes = [ReportNode("quote", message)]
+        if readiness.missing_stages:
+            blocker_labels = {
+                "deterministic-financial-summary": ("financial evidence", "财务证据", "財務證據"),
+                "financial-analyst": ("financial analysis", "基础财务分析", "基礎財務分析"),
+                "accounting-risk-analyst": ("accounting risk", "会计风险分析", "會計風險分析"),
+                "business-analyst": ("business model", "商业模式分析", "商業模式分析"),
+                "source-risk-analysis": ("disclosure risk", "原始披露风险分析", "原始披露風險分析"),
+                "source-industry-analysis": ("industry analysis", "原始披露行业分析", "原始披露行業分析"),
+                "verified-research-dossier": ("verification", "研究核验", "研究核驗"),
+                "growth-opportunities": ("growth opportunities", "增长机会", "增長機會"),
+                "counter-analysis": ("counterarguments", "反方分析", "反方分析"),
+                "forecast-scenarios": ("scenarios", "情景分析", "情景分析"),
+            }
+            labels = blocker_labels.get(readiness.missing_stages[0])
+            if labels:
+                step = (f"Resume from {labels[0]}." if locale == EN else
+                        f"請從{labels[2]}繼續。" if locale == ZH_HANT else f"请从{labels[1]}继续。")
+                status_nodes.append(ReportNode("paragraph", step))
+        add_section("research-status", "Staged research" if locale == EN else "階段性研究" if locale == ZH_HANT else "阶段性研究", tuple(status_nodes))
 
     if isinstance(readiness.coverage, dict) and readiness.coverage.get("gaps"):
         coverage_labels = {
@@ -2173,7 +2323,7 @@ def assemble_report_document(
             if isinstance(item, dict) and item.get("evidence_id")
         )) if isinstance(evidence, list) else ()
         try:
-            metric_nodes, balance_nodes = _financial_nodes(content, locale)
+            metric_nodes, balance_nodes = _financial_nodes(content, locale, show_comparison_base=bool(intensity))
         except Exception:
             metric_nodes, balance_nodes = (), ()
             diagnostics.append(DeliveryDiagnostic("section_projection_failed", "presentation", "financial-overview"))
@@ -2285,6 +2435,31 @@ def assemble_report_document(
                 "paragraph",
                 ("Implied growth could not be calculated: " if locale == EN else "無法給出隱含增速：" if locale == ZH_HANT else "无法给出隐含增速：") + reverse_dcf_status_text(value.get("status"), locale),
             ))
+        coverage_rows = (readiness.coverage or {}).get("obligations", ())
+        restrictions = [item for item in coverage_rows if isinstance(item, dict)
+                        and item.get("state") == "method_restricted"]
+        if restrictions:
+            intrinsic = value.get("intrinsic_analysis") or {}
+            annual_base = format_money(intrinsic.get("base_free_cash_flow"), intrinsic.get("currency"))
+            base_period = str(intrinsic.get("base_fcf_period") or "")
+            roles = {item.get("obligation_id") for item in restrictions}
+            sources_for_limit = tuple(dict.fromkeys(ref for item in restrictions for ref in item.get("evidence_ids", ())))
+            text = (
+                f"The {base_period} FCFE proxy is {annual_base}. A non-positive base prevents the positive-base cash-flow methods from estimating implied growth or equity sensitivity."
+                if locale == EN else
+                f"{base_period} 股東現金流近似值為 {annual_base}。基數不為正，依賴正基數的現金流方法無法估計隱含增長或權益價值敏感性。"
+                if locale == ZH_HANT else
+                f"{base_period} 股东现金流近似值为 {annual_base}。基数不为正，依赖正基数的现金流方法无法估计隐含增长或权益价值敏感性。"
+            )
+            if "current_price_expectations" not in roles:
+                text = (
+                    f"The {base_period} FCFE proxy is {annual_base}, so the positive-base equity sensitivity cannot be calculated."
+                    if locale == EN else
+                    f"{base_period} 股東現金流近似值為 {annual_base}，無法計算依賴正基數的權益價值敏感性。"
+                    if locale == ZH_HANT else
+                    f"{base_period} 股东现金流近似值为 {annual_base}，无法计算依赖正基数的权益价值敏感性。"
+                )
+            valuation_nodes.append(ReportNode("paragraph", text, source_ids=sources_for_limit, role="notice"))
         valuation_nodes.extend(ReportNode("list_item", ("Limitation: " if locale == EN else "限制：") + reverse_dcf_disclaimer(locale) if locale == EN else reverse_dcf_disclaimer(locale)) for _ in range(1))
         add_section("deterministic-valuation", "Reverse DCF Implied Expectations" if locale == EN else "反向 DCF 隱含預期" if locale == ZH_HANT else "反向 DCF 隐含预期", valuation_nodes)
 
@@ -2342,6 +2517,8 @@ def assemble_report_document(
                 unit for unit in trusted_by_section[key]
                 if unit.get("role") == "analysis" and unit.get("validation_state") == "partial"
             ]
+            if intensity and not include_technical:
+                pending_units = []
             note_groups: dict[str, dict[str, Any]] = {}
             unit_note_groups: dict[str, dict[str, Any]] = {}
             if pending_units:
@@ -2386,6 +2563,8 @@ def assemble_report_document(
                     unit_note_groups[str(unit["node_id"])] = group
             emitted_context = set()
             for unit in trusted_by_section[key]:
+                if intensity and unit.get("role") == "analysis" and unit.get("validation_state") == "partial":
+                    continue
                 record = node_validation_record(unit)
                 for context_label in unit.get("context", ()):
                     identity = (context_label.get("path"), context_label.get("field"), context_label.get("text"))
@@ -2401,11 +2580,12 @@ def assemble_report_document(
                 # position) rather than turn every assumption into an
                 # indistinguishable paragraph. The proof remains body-bound.
                 def simple_nodes():
-                    minimum = minimum_presentation(unit, locale)
+                    minimum = minimum_presentation(unit, locale, context_nodes=trusted_by_section[key])
                     return [ReportNode("table", rows=minimum["rows"])] if minimum["kind"] == "table" else [
                         ReportNode("paragraph", minimum["text"])]
                 try:
-                    if isinstance(body, (dict, list)):
+                    from .report_projection import MONEY_FIELDS
+                    if isinstance(body, (dict, list)) or field in MONEY_FIELDS:
                         formatted = simple_nodes()
                     elif field in {"analysis", "summary", "text", "body", "conclusion", "reason"}:
                         formatted = _semantic_nodes(body, locale, field=field)
@@ -2419,6 +2599,15 @@ def assemble_report_document(
                         unit["source_path"], (unit["node_id"],)))
                 annotated = list(_apply_section_content_metadata(formatted,
                     role=unit["role"], source_ids=record.evidence_ids, record=record, materiality="material"))
+                if intensity and unit["role"] == "analysis_hypothesis":
+                    marker = "Analysis hypothesis" if locale == EN else "分析假設" if locale == ZH_HANT else "分析假设"
+                    annotated = [replace(node, text=f"**{marker}** · {node.text}")
+                                 if node.kind in {"paragraph", "list_item"} else node for node in annotated]
+                if intensity and (citation := citation_note(record.evidence_ids)):
+                    index = next((i for i in range(len(annotated) - 1, -1, -1)
+                                  if annotated[i].kind in {"paragraph", "list_item"}), None)
+                    if index is not None:
+                        annotated[index] = replace(annotated[index], text=f"{annotated[index].text} · {citation}")
                 note_group = unit_note_groups.get(str(unit.get("node_id") or ""))
                 if note_group is not None:
                     marker_index = next((index for index in range(len(annotated) - 1, -1, -1)
@@ -2567,6 +2756,7 @@ def assemble_report_document(
                 nodes.extend(ReportNode("list_item", f"{label}：{verification.get(field, 0)}") for field, label in ((("claim_count", "結論數量"), ("verified_claim_count", "已驗證結論"), ("unsupported_fact_count", "無證據事實")) if locale == ZH_HANT else (("claim_count", "结论数量"), ("verified_claim_count", "已验证结论"), ("unsupported_fact_count", "无证据事实"))))
             if include_technical and isinstance(verification.get("issues"), list):
                 nodes.extend(ReportNode("list_item", str(issue)) for issue in verification["issues"])
+            nodes.extend(_financial_conflict_nodes(verification, display_evidence, locale))
             add_section("verification-results", title, nodes)
 
     if sources:
@@ -2598,25 +2788,25 @@ def assemble_report_document(
         from .reporting import _artifact_title
         process_title = "Research Process" if locale == EN else "研究過程" if locale == ZH_HANT else "研究过程"
         process_nodes: list[ReportNode] = []
-        seen_stages: set[tuple[str, str]] = set()
-        for item in safe_artifacts:
-            stage_identity = _process_stage_identity(item)
-            if stage_identity is not None:
-                stage_id, status = stage_identity
-                if stage_identity in seen_stages:
-                    continue
-                seen_stages.add(stage_identity)
-                stage_title = _artifact_title(item, locale).strip() or stage_id
-                process_nodes.append(ReportNode(
-                    "list_item",
-                    f"{stage_title} · {_process_status_label(status, locale)}",
-                ))
-                continue
-            process_nodes.append(ReportNode(
-                "list_item",
-                f"{_artifact_label(item, locale)} · `{item.get('agent_id', '')}` · `{item.get('model_id', '')}`" if include_technical
-                else f"{_artifact_title(item, locale)} · {'Preserved' if locale == EN else '已保留'}",
-            ))
+        from .research_execution.stage_status import read_stage_statuses, recorded_checkpoint_states
+        checkpoints = recorded_checkpoint_states(safe_artifacts)
+        latest = read_stage_statuses(safe_artifacts)
+        for stage_id, status in latest.items():
+            if not any(stage == stage_id for stage, _ in checkpoints):
+                state = status.verification_state if status.verification_state != "pending" else status.generation_state
+                checkpoints[(stage_id, state)] = 1
+        for (stage_id, display_state), count in sorted(checkpoints.items()):
+            stage_title = _artifact_title({"artifact_type": "stage-checkpoint", "title": stage_id,
+                "agent_id": stage_id, "content": {"result": {"stage_id": stage_id}}}, locale).strip() or stage_id
+            repetitions = f" × {count}" if count > 1 else ""
+            process_nodes.append(ReportNode("list_item", f"{stage_title} · {_process_status_label(display_state, locale)}{repetitions}"))
+        # Full artifact history belongs to diagnostics, not hundreds of
+        # repetitive "preserved" rows in the ordinary investment report.
+        for kind in ("deterministic-financial-summary", "deterministic-valuation"):
+            item = latest_artifacts.get(kind)
+            if item:
+                process_nodes.append(ReportNode("list_item",
+                    f"{_artifact_title(item, locale)} · {'Preserved' if locale == EN else '已保留'}"))
         add_section("research-process", process_title, process_nodes)
         method_title = "Methodology" if locale == EN else "方法說明" if locale == ZH_HANT else "方法说明"
         method = (
@@ -2674,7 +2864,7 @@ def assemble_report_document(
         code = flow.get('diagnostic_code') if isinstance(flow, dict) else None
         if isinstance(code, str) and re.fullmatch(r'(?:MODEL|ASSERTION)_[A-Z0-9_]{1,80}', code):
             flow_diagnostics[str(result.get('stage_id') or '')] = code
-    if pending_verification_item_count or saved_judgments or flow_diagnostics:
+    if (pending_verification_item_count or saved_judgments or flow_diagnostics) and (not intensity or include_technical):
         summary_title = (
             "Verification Summary" if locale == EN else
             "核驗摘要" if locale == ZH_HANT else
@@ -2707,6 +2897,79 @@ def assemble_report_document(
             is_substantive=False,
         )
 
+    if intensity:
+        review_labels = {
+            "disabled": ("Independent AI review off", "獨立 AI 複核已關閉", "独立 AI 复核已关闭"),
+            "pending": ("Independent AI review incomplete", "獨立 AI 複核尚未完成", "独立 AI 复核尚未完成"),
+            "completed": ("Independent AI review completed", "獨立 AI 複核已完成", "独立 AI 复核已完成"),
+            "unknown": ("Independent AI review result unknown", "獨立 AI 複核結果未知", "独立 AI 复核结果未知"),
+        }
+        loc = 0 if locale == EN else 1 if locale == ZH_HANT else 2
+        findings = review or {}
+        label = review_labels.get(findings.get("state"), review_labels["disabled"])[loc]
+        if findings.get("state") == "pending" and findings.get("submission_state") == "not_submitted":
+            label = ("Independent AI review not submitted", "尚未提交獨立 AI 複核", "尚未提交独立 AI 复核")[loc]
+        report_kinds = {
+            "brief": ("Research brief", "研究簡報", "研究简报"),
+            "standard": ("Standard research", "標準研究", "标准研究"),
+            "deep": ("Deep research", "深入研究", "深入研究"),
+        }
+        review_nodes = [ReportNode("paragraph", label, role="notice")]
+        if findings.get("state") == "unknown":
+            pending = findings.get("unresolved_claims", 0)
+            impact = (f"{pending} judgments in the investment case and counterarguments still await review.",
+                      f"投資邏輯與反方分析中有 {pending} 項判斷仍待複核。",
+                      f"投资逻辑与反方分析中有 {pending} 项判断仍待复核。")[loc]
+            review_nodes.append(ReportNode("paragraph", impact, role="notice"))
+        elif findings.get("state") == "completed" and findings.get("unresolved_claims") == 0:
+            review_nodes.append(ReportNode("paragraph", ("No judgments remain unresolved.",
+                "沒有仍待複核的判斷。", "没有仍待复核的判断。")[loc], role="notice"))
+        add_section("independent-review-status", report_kinds.get(intensity, report_kinds["standard"])[loc],
+                    review_nodes, is_substantive=False)
+        admission = ((final or {}).get("content") or {}).get("financial_admission")
+        if isinstance(admission, dict):
+            labels = {
+                "revenue": ("revenue", "營業收入", "营业收入"),
+                "earnings": ("net income", "淨利潤", "净利润"),
+                "balance_sheet": ("balance-sheet facts", "資產負債表事實", "资产负债表事实"),
+                "operating_cash_flow": ("operating cash flow", "經營現金流", "经营现金流"),
+            }
+            missing = ", ".join(labels[key][loc] for key in admission.get("missing", ()) if key in labels)
+            if missing:
+                add_section("financial-inputs-to-complete", ("Financial sources to complete", "待補財報原件", "待补财报原件")[loc],
+                    [ReportNode("paragraph", (
+                        f"Find the same-period consolidated statements for {missing}, then retry financial preparation.",
+                        f"請補取同口徑的合併報表（{missing}），再重試財務資料準備。",
+                        f"请补取同口径的合并报表（{missing}），再重试财务资料准备。")[loc], role="notice")],
+                    is_substantive=False)
+        corrections = []
+        seen = set()
+        for item in reversed(safe_artifacts):
+            if item.get("artifact_type") != "stage-checkpoint":
+                continue
+            record = (((item.get("content") or {}).get("result") or {}).get("validation") or {}).get("record") or {}
+            for correction in record.get("local_corrections", ()):
+                body = correction.get("replacement")
+                if body and body not in seen:
+                    seen.add(body)
+                    source_ids = tuple(correction.get("evidence_ids", ()))
+                    citation = citation_note(source_ids)
+                    corrections.append(ReportNode("list_item", f"{body} · {citation}" if citation else body,
+                        source_ids=source_ids, role="source"))
+        if findings.get("contradictions"):
+            message = (
+                ("Independent review identified conflicting findings. Affected claims were withdrawn.",
+                 "獨立複核發現有衝突的判斷，受影響的主張已撤回。",
+                 "独立复核发现有冲突的判断，受影响的主张已撤回。")[loc])
+            add_section("review-corrections-impact", review_labels["completed"][loc],
+                        [ReportNode("paragraph", message, role="notice")], is_substantive=False)
+        if corrections:
+            add_section("source-corrections", ("Source corrections", "來源更正", "来源更正")[loc],
+                        corrections, is_substantive=False)
+        priority = {"independent-review-status": 0, "executive_summary": 1, "thesis": 2,
+                    "invalidation_conditions": 3, "review-corrections-impact": 4}
+        blocks.sort(key=lambda section: priority.get(section.section_id, 5))
+
     readiness = ReadinessView(
         state=str(readiness_value.get("state", "unknown")),
         complete=readiness_value.get("complete") is True,
@@ -2716,6 +2979,7 @@ def assemble_report_document(
         issues=tuple(str(item) for item in readiness_value.get("issues", []) if isinstance(item, str)) if isinstance(readiness_value.get("issues", []), (list, tuple)) else (),
         recovery_action=str(readiness_value.get("recovery_action", "")),
         coverage=copy.deepcopy(readiness_value.get("coverage")) if isinstance(readiness_value.get("coverage"), dict) else None,
+        origin=str(readiness_value.get("origin") or ""),
     ) if isinstance(readiness_value, dict) else ReadinessView(
         state="action_required",
         issues=("research_report_artifact_missing",),
@@ -2738,6 +3002,8 @@ def assemble_report_document(
         delivery_diagnostics=tuple(diagnostics),
         run_digest=RunDigest(str(run_id), len(safe_artifacts), final is not None, continuity_state, str(run_status)),
         include_technical=include_technical,
+        research_intensity=intensity,
+        independent_review=review,
     )
 
 
@@ -2855,7 +3121,16 @@ def render_html(document: ReportDocument) -> str:
             count = sum(node.kind == "list_item" for node in section.nodes)
             body = f'<details><summary>{escape(section.title)} ({count})</summary>{body}</details>'
         return f'<section id="{escape(section.section_id, quote=True)}">{body}</section>'
-    sections = "".join(section_html(section) for section in document.sections if section.is_visible)
+    visible = [section for section in document.sections if section.is_visible]
+    if document.research_intensity:
+        sections = "".join(section_html(section) for section in visible if section.section_id not in READING_DETAILS_SECTIONS)
+        details = "".join(section_html(section) for section in visible if section.section_id in READING_DETAILS_SECTIONS)
+        if details:
+            label = ("Sources and corrections" if document.language == EN else
+                     "來源與更正記錄" if document.language == ZH_HANT else "来源与更正记录")
+            sections += f"<details><summary>{escape(label)}</summary>{details}</details>"
+    else:
+        sections = "".join(section_html(section) for section in visible)
     title = document.company_name or ("OpenThesis Research Report" if document.language == EN else "OpenThesis 研究报告")
     status = document.run_digest.run_status.casefold()
     status_allows_complete = not status or status == "completed"
@@ -2873,6 +3148,8 @@ def render_html(document: ReportDocument) -> str:
         else "阶段性研究" if document.run_digest.artifact_count
         else "研究尚未形成可用报告"
     )
+    if document.research_intensity == "brief":
+        status = "Research brief" if document.language == EN else "研究簡報" if document.language == ZH_HANT else "研究简报"
     disclaimer = (
         "This report is research assistance, not investment advice or a trade instruction."
         if document.language == EN

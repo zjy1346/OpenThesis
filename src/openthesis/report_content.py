@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from .research_section_validation import (SECTION_PROOF_VERSION, DISPLAY_PENDING
 CONTENT_ROLES = frozenset({
     "analysis",
     "verified_analysis",
+    "analysis_hypothesis",
     "assumption",
     "fact_table",
     "source",
@@ -176,13 +178,16 @@ def invalidated_content_sections(artifacts: Any, *, run_id: str) -> set[str]:
                 "node_id", "source_artifact_id", "generation")) in bindings}
 
 
-def unresolved_content_invalidations(artifacts: Any, *, run_id: str) -> tuple[dict[str, Any], ...]:
+def unresolved_content_invalidations(artifacts: Any, *, run_id: str, trusted_nodes=None) -> tuple[dict[str, Any], ...]:
     """A new source-bound proof can close a correction, never erase its audit."""
-    nodes = read_trusted_snapshots(artifacts, run_id=run_id)
+    records = read_content_invalidations(artifacts, run_id=run_id)
+    if not records:
+        return ()
+    nodes = read_trusted_snapshots(artifacts, run_id=run_id) if trusted_nodes is None else trusted_nodes
     pending = []
     financial = next((row for row in reversed(artifacts) if row.get("run_id") == run_id
                       and row.get("artifact_type") == "deterministic-financial-summary"), None)
-    for record in read_content_invalidations(artifacts, run_id=run_id):
+    for record in records:
         replacement_ids = {"fact:" + item["new_fact"]["fact_id"] for item in record["corrections"]}
         replacement_ids.update("fact:" + item["new_fact"]["fact_id"].removeprefix("ingest:")
                                for item in record["corrections"] if item["new_fact"]["fact_id"].startswith("ingest:"))
@@ -311,20 +316,67 @@ def minimum_content(body: Any, source_path: str) -> dict[str, Any]:
     return {"kind": "table", "cells": cells}
 
 
-def minimum_presentation(node: dict[str, Any], language: str) -> dict[str, Any]:
+def minimum_presentation(node: dict[str, Any], language: str, *, context_nodes=()) -> dict[str, Any]:
     """Format only frozen primitive cells; no complex ReportDocument dependency."""
     import json
     import re
     from .i18n import EN, ZH_HANT, normalize_language
-    from .report_projection import format_report_semantic_value, report_field_label
+    from .report_projection import MONEY_FIELDS, format_report_semantic_value, report_field_label
     locale = normalize_language(language)
     minimum = node.get("minimal_content")
     if minimum is None:
         # Read-only compatibility for an old independently proven snapshot.
         minimum = minimum_content(node["body"], node["source_path"])
     if minimum["kind"] == "text":
-        return {"kind": "text", "text": minimum["text"]}
+        from .report_projection import report_display_value
+        return {"kind": "text", "text": report_display_value(minimum["text"], locale)}
     rows = [("Field", "Value") if locale == EN else ("項目", "內容") if locale == ZH_HANT else ("项目", "内容")]
+    scopes = {}
+    origin, generation = node.get("source_artifact_id"), node.get("generation")
+    if origin and generation:
+        for sibling in context_nodes:
+            path = str(sibling.get("source_path") or "")
+            if (sibling.get("source_artifact_id") != origin or sibling.get("generation") != generation
+                    or not path.endswith(".currency")):
+                continue
+            code = str(sibling.get("body") or "").strip().upper()
+            code = code if sibling.get("validation_state") == "verified" and re.fullmatch(r"[A-Z]{3}", code) and code != "XXX" else None
+            parent = path.rsplit(".", 1)[0]
+            scopes[parent] = code if parent not in scopes or scopes[parent] == code else None
+
+    def currency_at(field, expected):
+        # Use only an explicit declaration in this exact frozen body/path.
+        # Never borrow the listing currency or a sibling table's declaration.
+        current, currency = node.get("body"), None
+        source_path = str(node.get("source_path") or "")
+        # A list minimum keeps its source-field prefix for labels. Resolve
+        # it relative to the body, while currency scope remains absolute.
+        if isinstance(current, list):
+            leaf = source_path.rsplit(".", 1)[-1]
+            relative = field[len(leaf):] if field.startswith(leaf + "[") else field
+        elif isinstance(current, dict):
+            relative = field
+        else:
+            relative = ""
+        absolute = source_path + (relative if relative.startswith("[") else "." + relative if relative else "")
+        parents = [scope for scope in scopes if absolute.startswith(scope + ".") or absolute.startswith(scope + "[")]
+        if parents:
+            currency = scopes[max(parents, key=len)]
+        for token in re.findall(r"[^.\[\]]+|\[\d+\]", relative):
+            if isinstance(current, dict) and "currency" in current:
+                code = str(current["currency"] or "").strip().upper()
+                currency = code if re.fullmatch(r"[A-Z]{3}", code) and code != "XXX" else None
+            if token.startswith("["):
+                index = int(token[1:-1])
+                if not isinstance(current, list) or index >= len(current):
+                    return None
+                current = current[index]
+            elif isinstance(current, dict) and token in current:
+                current = current[token]
+            else:
+                return None
+        return currency if current == expected else None
+
     for cell in minimum["cells"]:
         field, value = cell["field"], cell["value"]
         parts = field.split(".")
@@ -332,9 +384,20 @@ def minimum_presentation(node: dict[str, Any], language: str) -> dict[str, Any]:
             + "".join(re.findall(r"\[\d+\]", part)) for part in parts)
         formatted = (cell["semantic_text"] if "semantic_text" in cell else
                      format_report_semantic_value(value, re.sub(r"\[\d+\]", "", parts[-1])))
+        leaf = re.sub(r"\[\d+\]", "", parts[-1])
+        if formatted is None and leaf in MONEY_FIELDS and not isinstance(value, bool) and isinstance(value, (int, float)):
+            currency = currency_at(field, value)
+            if currency:
+                try:
+                    formatted = format_report_semantic_value(value, leaf, currency)
+                except Exception:
+                    # A formatter failure must not erase a proved amount or
+                    # its explicitly bound currency. Exact scalar stays saved.
+                    formatted = f"{currency} {value}"
         if formatted is None:
             if isinstance(value, str):
-                formatted = value
+                from .report_projection import report_display_value
+                formatted = report_display_value(value, locale)
             elif isinstance(value, bool):
                 formatted = ("Yes" if value else "No") if locale == EN else ("是" if value else "否")
             elif isinstance(value, (int, float)):
@@ -380,10 +443,15 @@ def trusted_snapshot_for_artifact(artifact: dict[str, Any], *, evidence_records:
         target, generation = "report", str(artifact.get("artifact_id") or "")
     else:
         return None
+    proven = [node for node in proven_content_nodes(value, audit)
+              if node.get("body") not in (None, "", [], {})]
+    if not proven:
+        return None
     nodes = []
     references = {}
     dependency_records = {reference["evidence_id"]: reference for reference in evidence_records
                           if isinstance(reference, dict) and isinstance(reference.get("evidence_id"), str)}
+    needed_ids = {key for node in proven for key in node.get("evidence_ids", ())}
 
     def dependency_closure(ids):
         pending, found = list(ids), set()
@@ -396,8 +464,9 @@ def trusted_snapshot_for_artifact(artifact: dict[str, Any], *, evidence_records:
             if isinstance(inputs, (tuple, list)):
                 pending.extend(item for item in inputs if isinstance(item, str) and item in dependency_records)
         return sorted(found)
-    for reference in evidence_records:
-        if not isinstance(reference, dict) or not isinstance(reference.get("evidence_id"), str):
+    for key in needed_ids:
+        reference = dependency_records.get(key)
+        if reference is None:
             continue
         url = str(reference.get("source_url") or reference.get("url") or "")
         try:
@@ -406,11 +475,9 @@ def trusted_snapshot_for_artifact(artifact: dict[str, Any], *, evidence_records:
         except ValueError:
             safe = False
         if safe:
-            references[reference["evidence_id"]] = {"evidence_id": reference["evidence_id"], "source_url": url,
+            references[key] = {"evidence_id": key, "source_url": url,
                 "locator": str(reference.get("locator") or ""), "content_hash": str(reference.get("content_hash") or "")}
-    for node in proven_content_nodes(value, audit):
-        if node.get("body") in (None, "", [], {}):
-            continue
+    for node in proven:
         display_section = node["section_id"]
         if display_section == "stage":
             display_section = {"business-analyst": "business_model", "financial-analyst": "financial_quality",
@@ -464,6 +531,8 @@ def read_trusted_snapshots(artifacts: Any, *, run_id: str) -> tuple[dict[str, An
                        if row.get("artifact_type") == "trusted-content-snapshot"
                        and isinstance(row.get("content"), dict)}
     for artifact in tuple(values):
+        if artifact.get("artifact_type") not in {"stage-checkpoint", "research-report"}:
+            continue
         if artifact.get("artifact_id") in snapshotted_ids:
             continue
         snapshot = trusted_snapshot_for_artifact(artifact, evidence_records=evidence_records)
@@ -521,11 +590,19 @@ def read_trusted_snapshots(artifacts: Any, *, run_id: str) -> tuple[dict[str, An
         # separately named list contexts distinct. This is not permission to
         # merge raw candidates or reuse content after source correction.
         positions = set()
+        atomic_sections = set()
         for snapshot in reversed(snapshots):
             for node in snapshot.get("nodes", ()):
                 if not isinstance(node, dict):
                     continue
                 if is_structural_content_path(str(node.get("source_path") or "")):
+                    continue
+                if (re.search(r"(?:^|\.)inputs\[\d+\]$", str(node.get("source_path") or ""))
+                        and isinstance(node.get("body"), str)
+                        and re.fullmatch(r"(?:@[EF]\d+|(?:fact|filing|evidence):[\w.:/-]+)", node["body"])):
+                    continue  # a transport/source ID is not independent prose
+                section = node.get("display_section_id", node["section_id"])
+                if section in atomic_sections:
                     continue
                 if tuple(node.get(key) for key in ("node_id", "source_artifact_id", "generation")) in revoked:
                     continue
@@ -537,6 +614,11 @@ def read_trusted_snapshots(artifacts: Any, *, run_id: str) -> tuple[dict[str, An
                 identity = (node.get("display_section_id", node["section_id"]), node["body_sha256"],
                             tuple(node.get("evidence_ids", ())), node.get("role"), node.get("context_sha256"))
                 nodes.setdefault(identity, node)
+            # Scenario weights and assumptions form one alternative set.
+            # Partial sibling retention must never sum two scenario generations.
+            if any(isinstance(node, dict) and node.get("display_section_id", node.get("section_id")) == "scenarios"
+                   for node in snapshot.get("nodes", ())):
+                atomic_sections.add("scenarios")
     return _replay_saved_assertion_proofs(tuple(nodes.values()), values, evidence_records)
 
 
@@ -664,7 +746,7 @@ def trusted_node_is_substantive(node: dict[str, Any]) -> bool:
     """
     if not isinstance(node.get("body"), str) or not node["body"].strip():
         return False
-    if node.get("role") == "assumption":
+    if node.get("role") in {"assumption", "analysis_hypothesis"}:
         return node.get("validation_state") == "labelled"
     return (node.get("role") in {"analysis", "verified_analysis"} and node.get("validation_state") == "verified"
             or node.get("role") == "analysis" and node.get("validation_state") == "partial"

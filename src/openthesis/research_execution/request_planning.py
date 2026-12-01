@@ -6,8 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from .input_budget import input_measurement
-from .model import provider_context_capability, provider_declares_context_capability
+from .input_budget import assess_request_input, input_measurement, role_reflow_limit
+from .model import provider_context_capability
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +32,8 @@ class RequestCompilationError(ValueError):
 
 
 def plan_role_requests(workflow, registry, inputs, saved=None, *, reused_stage_ids=(),
-                       stage_inputs=None, request_materials=None, compilation_errors=None):
+                       stage_inputs=None, request_materials=None, compilation_errors=None, local_stage_ids=(),
+                       combined_verification=False, plan_verification=True):
     # This uses the same request builder as dispatch. Source text remains
     # complete; local estimates never masquerade as provider billed tokens.
     from ..research import _agent_prompt_bundle, _agent_role, _deduplicated_stage_context
@@ -47,6 +48,8 @@ def plan_role_requests(workflow, registry, inputs, saved=None, *, reused_stage_i
     for spec in registry.stages:
         levels[spec.stage_id] = max((levels[key] + 1 for key in spec.depends_on), default=0)
     for spec in registry.stages:
+        if spec.stage_id in local_stage_ids:
+            continue
         frozen_inputs = (stage_inputs or {}).get(spec.stage_id, inputs)
         dependencies = dependency_request_values(spec, saved)
         packets[spec.stage_id] = (request_materials(spec, frozen_inputs, dependencies) if request_materials else
@@ -61,7 +64,7 @@ def plan_role_requests(workflow, registry, inputs, saved=None, *, reused_stage_i
             key in packet.agent_id for key in ("growth", "skeptic", "forecast", "counter", "synthes"))
         return min(output_limits[stage_id], 8192 if complex_stage else 4096)
     for spec in registry.stages:
-        if spec.stage_id in reused_stage_ids:
+        if spec.stage_id in reused_stage_ids or spec.stage_id in local_stage_ids:
             continue
         packet = packets[spec.stage_id]
         context_json, _ = _deduplicated_stage_context(packet.context_json, packet.agent_id)
@@ -72,29 +75,42 @@ def plan_role_requests(workflow, registry, inputs, saved=None, *, reused_stage_i
         except RequestCompilationError as error:
             if compilation_errors is None:
                 raise
-            compilation_errors[spec.stage_id] = error
-            # A failed local compile forecasts no physical model request.
-            # Dispatch records its needs-action result without calling a model.
+            if not spec.depends_on:
+                compilation_errors[spec.stage_id] = error
+            # With dependencies this is a forecast, not the actual compiled
+            # request. A failed estimate must not veto a later valid wire.
             continue
         provider = workflow._stage_budget_provider(packet.agent_id)
-        measured = input_measurement(provider, system, user)
+        capacity = provider_context_capability(provider)
+        measured = assess_request_input(provider, capacity, system, user,
+                                        output_reserve=output_limits[spec.stage_id])
+        resolved_role = _agent_role(packet.agent_id, packet.role_id)
         # Future dependency bodies do not exist yet. Explicit output allowances
         # are a planning estimate, not a copy of the full source graph N times.
-        dependency_estimate = sum(visible_allowance(key) for key in spec.depends_on if key not in saved)
+        dependency_estimate = sum(visible_allowance(key) for key in spec.depends_on
+                                  if key not in saved and key in packets)
         rows.append({"stage_id": spec.stage_id, "purpose": "generation", "input_estimate": measured["tokens"] + dependency_estimate,
             "compiled_input_estimate": measured["tokens"], "input_counting_method": measured["method"],
-            "input_bytes": measured["input_bytes"], "pending_dependency_output_estimate": dependency_estimate,
+            "input_bytes": measured["input_bytes"], "request_body_bytes": measured["request_body_bytes"],
+            "context_window_tokens": measured["context_window_tokens"],
+            "physical_byte_limit": measured["request_body_limit_bytes"],
+            "compiled_input_decision": measured["decision"],
+            "suggested_group_bytes": role_reflow_limit(resolved_role, measured, capacity),
+            "compiled_input_range": measured.get("estimated_token_range"),
+            "pending_dependency_output_estimate": dependency_estimate,
             "output_limit": output_limits[spec.stage_id]})
-        material = frozen_packet_materials(context_json, _agent_role(packet.agent_id, packet.role_id),
+        material = frozen_packet_materials(context_json, resolved_role,
             reading_lane=packet.prior_artifacts.get("source_research_lane"))
         identities = {}
         all_identities = {}
+        facts_by_id = {fact.get("fact_id"): fact for fact in reversed(material.get("accepted_facts", ()))
+                       if isinstance(fact, dict) and isinstance(fact.get("fact_id"), str)}
         for records in material.get("evidence_partitions", {}).values():
             for record in records:
                 if not isinstance(record, dict):
                     continue
                 if "accepted_fact_ref" in record:
-                    fact = next((fact for fact in material.get("accepted_facts", ()) if fact.get("fact_id") == record["accepted_fact_ref"]), {})
+                    fact = facts_by_id.get(record["accepted_fact_ref"], {})
                     record = {**fact, **record}
                 if source_text(record):
                     identity = source_identity(record)
@@ -118,13 +134,16 @@ def plan_role_requests(workflow, registry, inputs, saved=None, *, reused_stage_i
         # atomically; a larger necessary repair appends its actual work item.
         rows[-1]["repair_input_estimate"] = min(measured["tokens"], 4096 + fact_boundary + sum(source_sizes[:8]))
         rows[-1]["repair_input_basis"] = "four_assertion_patch_with_complete_source_units_estimate_not_supplier_usage_or_dispatch_filter"
+        if not plan_verification:
+            continue
         # Reasoning allowance does not manufacture additional visible claims.
         # This remains an explicit estimate until the actual candidate exists.
         complex_stage = spec.stage_id not in {"business-analyst", "source-industry-analysis", "source-risk-analysis"} and any(
             key in packet.agent_id for key in ("growth", "skeptic", "forecast", "counter", "synthes"))
         visible_target = min(output_limits[spec.stage_id], 8192 if complex_stage else 4096)
         expected_assertions = max(1, math.ceil(visible_target / 1024))
-        key = (levels[spec.stage_id], getattr(getattr(provider, "config", None), "public_id", "workflow-model"))
+        key = (0 if combined_verification else levels[spec.stage_id],
+               getattr(getattr(provider, "config", None), "public_id", "workflow-model"))
         group = verification_groups.setdefault(key, {"stage_id": spec.stage_id, "provider": provider,
             "identities": {}, "assertions": 0, "stages": []})
         group["identities"].update(identities)

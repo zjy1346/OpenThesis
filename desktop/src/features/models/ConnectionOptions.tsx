@@ -19,7 +19,6 @@ export function compatibleDefaultProfile(protocol: "chat_completions" | "ollama"
     source: "compatible_default",
     stream: protocol === "ollama" ? "ndjson" : "sse",
     output_parameter: protocol === "ollama" ? "num_predict" : "max_tokens",
-    output_semantics: "visible_output_tokens_only",
     output_limit: null,
     allow_unbounded_output: false,
     include_usage: false,
@@ -278,6 +277,14 @@ export function ConnectionOptions({ language, endpoint, protocol, profile, trans
         <label>{text.usage}<select value={profile.usage} onChange={event => change("usage", event.target.value as typeof profile.usage)}><option value="unknown">{text.unknown}</option><option value="openai">Chat Completions usage</option><option value="deepseek">DeepSeek usage</option><option value="ollama">Ollama usage</option></select><small>{text.usageHint}</small></label>
         <label>{text.output}<select value={profile.output_parameter} onChange={event => change("output_parameter", event.target.value as typeof profile.output_parameter)}><option value="unknown">{text.unknown}</option>{protocol === "ollama" ? <option value="num_predict">options.num_predict</option> : <><option value="max_tokens">max_tokens</option><option value="max_completion_tokens">max_completion_tokens</option></>}</select></label>
         <label>{text.semantics}<select value={profile.output_semantics} onChange={event => change("output_semantics", event.target.value as typeof profile.output_semantics)}><option value="unknown">{text.unknown}</option><option value="total_generated_tokens_including_reasoning">{text.total}</option><option value="visible_output_tokens_only">{text.visible}</option></select></label>
+        {protocol === "chat_completions" && <label>{language === "en" ? "Thinking control" : language === "zh-Hant" ? "思考控制" : "思考控制"}
+          <select value={profile.thinking_protocol ?? ""} onChange={event => change("thinking_protocol",
+            (event.target.value || null) as ConnectionCapabilityProfile["thinking_protocol"])}>
+            <option value="">{text.unknown}</option>
+            <option value="deepseek_chat">DeepSeek Chat Completions</option>
+            <option value="openai_effort">OpenAI reasoning_effort (low / medium / high)</option>
+          </select>
+        </label>}
         <label>{text.cap}<input type="number" min={1} max={2147483647} value={profile.output_limit ?? ""} onChange={event => change("output_limit", event.target.value ? Number(event.target.value) : null)} /></label>
         <label>{text.upstream}<select value={profile.upstream} onChange={event => change("upstream", event.target.value as typeof profile.upstream)}><option value="unknown">{text.unknown}</option><option value="direct">{text.directRoute}</option><option value="proxy">{text.proxyRoute}</option></select></label>
       </div>

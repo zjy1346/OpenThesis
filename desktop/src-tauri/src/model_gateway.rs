@@ -10,12 +10,13 @@ use reqwest::{Client, Response};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, State, Emitter};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -32,11 +33,13 @@ pub(crate) struct ModelGateway {
     expected_configuration_version: Option<i64>,
     probe_parent: String,
     cancellation: Option<Arc<AtomicBool>>,
+    thinking_requested: Option<String>,
+    thinking_level: Option<String>,
 }
 
 impl ModelGateway {
     pub(crate) fn new(center: Arc<ModelCenter>) -> Self {
-        Self { center, events: None, max_output_tokens: None, probe: false, expected_configuration_version: None, probe_parent: String::new(), cancellation:None }
+        Self { center, events: None, max_output_tokens: None, probe: false, expected_configuration_version: None, probe_parent: String::new(), cancellation:None, thinking_requested:None, thinking_level:None }
     }
 
     fn with_output_token_budget(mut self, max_output_tokens: Option<u32>) -> Self {
@@ -241,7 +244,7 @@ impl ModelGateway {
         let timeout = u64::try_from(model.timeout_seconds)
             .unwrap_or(180)
             .clamp(5, 600);
-        let client = build_client(&connection, timeout)?;
+        let client = build_client_with_timeout(&connection, self.text_phase_timeout(&model).is_none().then_some(timeout))?;
         let result = if model.protocol == "ollama" {
             self.generate_ollama(
                 &client,
@@ -380,7 +383,7 @@ impl ModelGateway {
             if let Some(profile) = &model.capability_profile { profile.apply_json(&mut payload,&model.protocol,json_mode); }
             else if json_mode { payload["format"] = json!("json"); }
             declared_budget = self.apply_declared_budget(&model,&mut payload)?;
-            self.probe_wire(&model,"vision",||self.post_text_contract(&client, &url, &mut payload, secret_ref, &model.provider_id, model.capability_profile.as_ref()))
+            self.probe_wire(&model,"vision",||self.post_text_contract(&client, &url, &mut payload, secret_ref, &model.provider_id, model.capability_profile.as_ref(), None))
                 .map_err(|error| self.pause_on_auth_failure(&model, error))?
         } else {
             let url = model.transport.url(&model.endpoint, "chat/completions", false).map_err(GatewayError::configuration)?;
@@ -406,7 +409,7 @@ impl ModelGateway {
             // A physical call is one attempt. Parameter repairs belong to the caller's budgeted ledger.
             let _ = allow_format_fallback;
             declared_budget = self.apply_declared_budget(&model,&mut payload)?;
-            self.probe_wire(&model,"vision",||self.post_text_contract(&client, &url, &mut payload, secret_ref, &model.provider_id, model.capability_profile.as_ref()))
+            self.probe_wire(&model,"vision",||self.post_text_contract(&client, &url, &mut payload, secret_ref, &model.provider_id, model.capability_profile.as_ref(), None))
                 .map_err(|error| self.pause_on_auth_failure(&model, error))?
         };
         let (content, finish_reason) = if model.protocol == "ollama" {
@@ -435,6 +438,7 @@ impl ModelGateway {
         };
         let mut result = self.result(&model, content, finish_reason);
         result.meta.apply_usage(&response);
+        apply_output_budget_hard_limit_receipt(&mut result.meta, &model);
         if let Some((tokens,field,semantics)) = declared_budget { result.meta.output_budget_tokens=Some(tokens); result.meta.output_budget_wire_field=Some(field); result.meta.output_budget_semantics=Some(semantics); }
         Ok(result)
     }
@@ -473,14 +477,20 @@ impl ModelGateway {
             )
         });
         let declared_budget = self.apply_declared_budget(model,&mut payload)?;
+        let thinking_protocol = crate::connection_contract::thinking_levels(
+            &model.provider_id, &model.endpoint, &model.protocol, &model.model_id, model.capability_profile.as_ref());
+        let thinking_sent = self.thinking_level.as_deref()
+            .and_then(|level| crate::connection_contract::apply_thinking(&mut payload, thinking_protocol, level));
         let _ = allow_format_fallback;
-        let response = self.probe_wire(model,"text",||self.post_text_contract(client, &url, &mut payload, secret, &model.provider_id, model.capability_profile.as_ref()))?;
+        let response = self.probe_wire(model,"text",||self.post_text_contract(client, &url, &mut payload, secret, &model.provider_id, model.capability_profile.as_ref(), self.text_phase_timeout(model)))?;
         let (content, finish_reason) = parse_openai_compatible_message(
             &response,
             "The provider response did not contain message.content.",
         )?;
         let mut result = self.result(model, content, finish_reason);
+        result.meta.thinking_sent = thinking_sent.map(str::to_owned);
         result.meta.apply_usage(&response);
+        apply_output_budget_hard_limit_receipt(&mut result.meta, model);
         apply_output_budget_receipt(&mut result.meta, output_budget_support);
         if let Some((tokens,field,semantics)) = declared_budget { result.meta.output_budget_tokens=Some(tokens); result.meta.output_budget_wire_field=Some(field); result.meta.output_budget_semantics=Some(semantics); }
         Ok(result)
@@ -520,7 +530,7 @@ impl ModelGateway {
             )
         });
         let declared_budget = self.apply_declared_budget(model,&mut payload)?;
-        let response = self.probe_wire(model,"text",||self.post_text_contract(client, &url, &mut payload, secret, &model.provider_id, model.capability_profile.as_ref()))?;
+        let response = self.probe_wire(model,"text",||self.post_text_contract(client, &url, &mut payload, secret, &model.provider_id, model.capability_profile.as_ref(), self.text_phase_timeout(model)))?;
         let content = response
             .pointer("/message/content")
             .and_then(Value::as_str)
@@ -538,6 +548,7 @@ impl ModelGateway {
             .map(str::to_string);
         let mut result = self.result(model, content, finish_reason);
         result.meta.apply_usage(&response);
+        apply_output_budget_hard_limit_receipt(&mut result.meta, model);
         apply_output_budget_receipt(&mut result.meta, output_budget_support);
         if let Some((tokens,field,semantics)) = declared_budget { result.meta.output_budget_tokens=Some(tokens); result.meta.output_budget_wire_field=Some(field); result.meta.output_budget_semantics=Some(semantics); }
         Ok(result)
@@ -644,6 +655,8 @@ impl ModelGateway {
                 temperature: model.temperature,
                 timeout_seconds: model.timeout_seconds,
                 output_budget_tokens: None,
+                wire_message_receipt: None,
+                output_budget_hard_limit_tokens: None,
                 output_budget_wire_field: None,
                 output_budget_semantics: None,
                 input_tokens: None,
@@ -656,6 +669,9 @@ impl ModelGateway {
                 http_status: None,
                 provider_request_id: None,
                 reasoning_in_output: None,
+                thinking_requested: self.thinking_requested.clone(),
+                thinking_sent: None,
+                usage_conflict: None,
                 transport_observation: None,
                 usage_source: if model.capability_profile.as_ref().is_some_and(|p| p.upstream != "direct") || model.provider_id == "custom" { "endpoint_reported_upstream_unverified".into() } else { "provider_response".into() },
             },
@@ -667,11 +683,18 @@ impl ModelGateway {
         &self, client: &Client, url: &reqwest::Url, payload: &mut Value,
         secret: Option<&str>, provider_id: &str,
     ) -> Result<Value, GatewayError> {
-        self.post_text_contract(client,url,payload,secret,provider_id,None)
+        self.post_text_contract(client,url,payload,secret,provider_id,None,None)
     }
+
+    fn text_phase_timeout(&self, model: &ConfiguredModelRuntime) -> Option<Duration> {
+        (!self.probe && self.events.is_some()).then(||
+            Duration::from_secs(model.timeout_seconds.clamp(5, 600) as u64))
+    }
+
     fn post_text_contract(
         &self, client: &Client, url: &reqwest::Url, payload: &mut Value,
         secret: Option<&str>, provider_id: &str, profile: Option<&crate::connection_contract::CapabilityProfile>,
+        phase_timeout: Option<Duration>,
     ) -> Result<Value, GatewayError> {
         let events = self.events.as_ref();
         let protocol = profile.map(|p| p.stream.as_str()).filter(|p| *p != "none").or_else(|| if profile.is_none() { provider_registry::text_stream_protocol(provider_id) } else { None });
@@ -684,20 +707,33 @@ impl ModelGateway {
             }
         }
         if let Some(events)=events { events.activity("connecting", 0); }
-        let request = authorize(client.post(url.clone()).json(payload), secret)?;
+        let body = serialize_text_request(payload)?;
+        let wire_receipt = gateway_message_receipt_bytes(payload, &body);
+        let request = authorize(client.post(url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json").body(body), secret)?;
         if let Some(events)=events { events.activity("waiting_response",0); }
-        let mut response = self.await_provider(||request.send())?;
-        if let Some(events)=events { events.activity("connected", 0); }
-        if !response.status().is_success() {
-            return self.await_gateway(read_json_response_async(response, secret));
-        }
+        let mut response = self.await_gateway(with_wire_timeout(
+            async { request.send().await.map_err(GatewayError::delivery) },
+            phase_timeout, "MODEL_FIRST_RESPONSE_TIMEOUT"))?;
         let status = response.status().as_u16();
         let request_id = ["x-request-id", "request-id"].iter().find_map(|name|
             response.headers().get(*name).and_then(|v| v.to_str().ok())
-                .filter(|v| v.len() <= 256 && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))).map(str::to_string));
+                .filter(|v| !v.is_empty() && v.len() <= 256 && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))).map(str::to_string));
+        if let Some(events)=events {
+            events.frame("response_headers", json!({"http_status": status, "provider_request_id": request_id}));
+            events.activity("connected", 0);
+        }
+        if !response.status().is_success() {
+            return self.await_gateway(with_wire_timeout(read_json_response_async(response, secret),
+                phase_timeout, "MODEL_STREAM_IDLE_TIMEOUT")).map_err(|mut error| {
+                    error.http_status = Some(status);
+                    error
+                });
+        }
         let annotate = |mut value: Value| {
             if let Some(object) = value.as_object_mut() {
                 object.insert("_openthesis_http_status".into(), json!(status));
+                object.insert("_openthesis_wire_message_receipt".into(), wire_receipt.clone());
                 object.insert("_openthesis_provider_request_id".into(), json!(request_id));
             }
             value
@@ -708,20 +744,25 @@ impl ModelGateway {
             value if value.contains("text/event-stream") => StreamFormat::Sse,
             value if value.contains("ndjson") || value.contains("jsonl") => StreamFormat::Ndjson,
             _ => {
-                let mut value = self.await_gateway(read_json_response_async(response, secret))?;
+                let mut value = self.await_gateway(with_wire_timeout(read_json_response_async(response, secret),
+                    phase_timeout, "MODEL_STREAM_IDLE_TIMEOUT"))?;
                 if let Some(object) = value.as_object_mut() { object.insert("_openthesis_transport_observation".into(),json!(if protocol.is_some() {"declared_stream_returned_non_stream_body"} else {"non_streaming_response"})); }
                 return Ok(annotate(value));
             }
         };
         let mut decoder = ProviderStreamDecoder::new(format);
+        let mut last_progress = Instant::now();
         loop {
             let previous_length = decoder.partial_content().len();
-            let chunk = match self.await_provider(||response.chunk()) {
+            let remaining = phase_timeout.map(|limit| limit.saturating_sub(last_progress.elapsed()));
+            let chunk = match self.await_gateway(with_wire_timeout(
+                async { response.chunk().await.map_err(GatewayError::delivery) },
+                remaining, "MODEL_STREAM_IDLE_TIMEOUT")) {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(error) => {
                     if let Some(events)=events { events.preserve_partial(decoder.partial_content()); }
-                    if error.code=="MODEL_CALL_CANCELLED" { return Err(error); }
+                    if matches!(error.code.as_str(), "MODEL_CALL_CANCELLED" | "MODEL_STREAM_IDLE_TIMEOUT") { return Err(error); }
                     return Err(GatewayError::new(
                         if error.code=="MODEL_SUBMISSION_UNKNOWN" { "MODEL_TIMEOUT" } else { "MODEL_STREAM_INTERRUPTED" },
                         "The remote stream did not complete within this request; submission outcome is unknown.", false));
@@ -730,6 +771,9 @@ impl ModelGateway {
             match decoder.push(&chunk) {
                 Ok(activity) => {
                     let added = &decoder.partial_content()[previous_length..];
+                    if activity.iter().any(|item| item.bytes > 0 && matches!(item.kind, "content" | "reasoning")) {
+                        last_progress = Instant::now();
+                    }
                     if let Some(events)=events {
                         if !added.is_empty() { events.frame("content", json!({"text": added})); }
                         for item in activity { events.activity(item.kind, item.bytes); }
@@ -747,12 +791,6 @@ impl ModelGateway {
             if let Some(events)=events { events.preserve_partial(&partial); }
             GatewayError::new(code, "The remote stream has no confirmed terminal record.", false)
         })
-    }
-
-    fn await_provider<T,F:std::future::Future<Output=Result<T,reqwest::Error>>>(&self, make:impl FnOnce()->F) -> Result<T,GatewayError> {
-        // reqwest creates timeout timers in send(), so construct its future
-        // inside the same runtime used to poll/cancel it.
-        self.await_gateway(async {make().await.map_err(GatewayError::delivery)})
     }
 
     fn await_gateway<T>(&self, future:impl std::future::Future<Output=Result<T,GatewayError>>) -> Result<T,GatewayError> {
@@ -917,6 +955,8 @@ impl ModelGateway {
                     temperature: None,
                     timeout_seconds: 30,
                     output_budget_tokens: None,
+                    wire_message_receipt: None,
+                    output_budget_hard_limit_tokens: None,
                     output_budget_wire_field: None,
                     output_budget_semantics: None,
                     input_tokens: None,
@@ -931,6 +971,9 @@ impl ModelGateway {
                     http_status: None,
                     provider_request_id: None,
                     reasoning_in_output: None,
+                    thinking_requested: None,
+                    thinking_sent: None,
+                    usage_conflict: None,
                 },
                 capabilities: Vec::new(),
                 warnings: Vec::new(),
@@ -1209,6 +1252,12 @@ pub struct GatewayResponseMeta {
     pub provider_request_id: Option<String>,
     #[serde(default)]
     pub reasoning_in_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_requested: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_sent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_conflict: Option<String>,
     #[serde(default)]
     pub transport_observation: Option<String>,
     #[serde(default)]
@@ -1233,6 +1282,10 @@ pub struct GatewayResponseMeta {
     pub timeout_seconds: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_budget_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_message_receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_budget_hard_limit_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_budget_wire_field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1262,8 +1315,80 @@ fn apply_output_budget_receipt(
     }
 }
 
+fn apply_output_budget_hard_limit_receipt(
+    meta: &mut GatewayResponseMeta,
+    model: &ConfiguredModelRuntime,
+) {
+    meta.output_budget_hard_limit_tokens = model
+        .capability_profile
+        .as_ref()
+        .filter(|profile| profile.output_parameter != "unknown")
+        .and_then(|profile| profile.output_limit);
+}
+
+fn serialize_text_request(payload: &Value) -> Result<Vec<u8>, GatewayError> {
+    let body = serde_json::to_vec(payload).map_err(|_| {
+        let mut error = GatewayError::new("MODEL_GATEWAY_PROTOCOL_ERROR", "The text request could not be serialized.", false);
+        error.delivery_state = Some("not_sent".into());
+        error
+    })?;
+    if body.len() as u64 > MAX_GATEWAY_REQUEST_BYTES {
+        let mut error = GatewayError::new("MODEL_REQUEST_BODY_TOO_LARGE", "The serialized text request exceeds the gateway body limit.", false);
+        error.delivery_state = Some("not_sent".into());
+        return Err(error);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+fn gateway_message_receipt(payload: &Value) -> Value {
+    gateway_message_receipt_bytes(payload, &serialize_text_request(payload).expect("test text request"))
+}
+
+fn gateway_message_receipt_bytes(payload: &Value, body: &[u8]) -> Value {
+    let messages: Vec<Value> = payload.get("messages").and_then(Value::as_array)
+        .map(|items| items.iter().map(|message| {
+            let content = message.get("content").unwrap_or(&Value::Null);
+            let encoded = content.as_str().map(|text| text.as_bytes().to_vec())
+                .unwrap_or_else(|| serde_json::to_vec(content).unwrap_or_default());
+            json!({"role": message.get("role").and_then(Value::as_str),
+                "content_bytes": encoded.len(), "content_sha256": format!("{:x}", Sha256::digest(&encoded)),
+                "content_encoding": if content.is_string() {"utf8_text"} else {"serde_json_value"}})
+        }).collect()).unwrap_or_default();
+    json!({"schema":"gateway-wire-boundaries-342-v1", "request_bytes":body.len(),
+        "request_sha256":format!("{:x}",Sha256::digest(body)), "messages":messages,
+        "basis":"final_serde_json_body_without_http_auth_headers", "not_supplier_token_usage":true})
+}
+
+#[cfg(test)]
+mod wire_receipt_342_tests {
+    use super::*;
+    #[test]
+    fn escaped_serialized_body_above_limit_is_not_sent() {
+        let text = "\"\"".repeat((MAX_GATEWAY_REQUEST_BYTES / 4) as usize);
+        assert!((text.len() as u64) < MAX_GATEWAY_REQUEST_BYTES);
+        let error = serialize_text_request(&json!({"messages":[{"role":"user","content":text}]})).unwrap_err();
+        assert_eq!(error.code, "MODEL_REQUEST_BODY_TOO_LARGE");
+        assert_eq!(error.delivery_state.as_deref(), Some("not_sent"));
+    }
+    #[test]
+    fn receipt_describes_final_body_without_storing_prompts() {
+        let first = json!({"model":"test", "stream":true, "messages":[
+            {"role":"system","content":"rules"},{"role":"user","content":"财报与反证"}]});
+        let receipt = gateway_message_receipt(&first);
+        assert_eq!(receipt["request_bytes"], serde_json::to_vec(&first).unwrap().len());
+        assert_eq!(receipt["messages"][1]["content_bytes"], "财报与反证".len());
+        assert!(!receipt.to_string().contains("财报与反证"));
+        let second = json!({"model":"test", "stream":true, "messages":[
+            {"role":"system","content":"rules"},{"role":"user","content":"修订原件"}]});
+        assert_ne!(receipt["request_sha256"], gateway_message_receipt(&second)["request_sha256"]);
+        assert_eq!(receipt["messages"][0], gateway_message_receipt(&second)["messages"][0]);
+    }
+}
+
 impl GatewayResponseMeta {
     fn apply_usage(&mut self, response: &Value) {
+        self.wire_message_receipt = response.get("_openthesis_wire_message_receipt").cloned();
         self.http_status = response.get("_openthesis_http_status").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
         self.provider_request_id = response.get("_openthesis_provider_request_id").and_then(Value::as_str).map(str::to_string);
         self.transport_observation = response.get("_openthesis_transport_observation").and_then(Value::as_str).filter(|s| ["declared_stream_returned_non_stream_body","non_streaming_response"].contains(s)).map(str::to_string);
@@ -1284,6 +1409,17 @@ impl GatewayResponseMeta {
             "openai" => integer(&["/usage/completion_tokens_details/text_tokens"]),
             _ => None,
         };
+        if contract == "openai" {
+            if let Some(total) = self.output_tokens {
+                let reasoning = self.reasoning_tokens.unwrap_or(0);
+                let answer = self.answer_tokens.unwrap_or(0);
+                if reasoning > total || answer > total - reasoning {
+                    self.usage_conflict = Some("output_details_exceed_reported_total".into());
+                } else {
+                    self.reasoning_in_output = Some(true);
+                }
+            }
+        }
         self.cache_read_input_tokens = match contract {
             "deepseek" => integer(&["/usage/prompt_cache_hit_tokens"]),
             "ollama" => integer(&["/prompt_eval_cached_count"]),
@@ -1432,14 +1568,43 @@ fn build_client(
     connection: &ConnectionRuntime,
     timeout_seconds: u64,
 ) -> Result<Client, GatewayError> {
+    build_client_with_timeout(connection, Some(timeout_seconds))
+}
+
+async fn with_wire_timeout<T>(
+    future: impl std::future::Future<Output = Result<T, GatewayError>>,
+    limit: Option<Duration>,
+    code: &'static str,
+) -> Result<T, GatewayError> {
+    match limit {
+        Some(limit) => {
+            if !limit.is_zero() {
+                if let Ok(result) = tokio::time::timeout(limit, future).await {
+                    return result;
+                }
+            }
+            let mut error = GatewayError::new(code, "The remote request did not complete in this wait window.", false);
+            error.delivery_state = Some("unknown".into());
+            Err(error)
+        }
+        None => future.await,
+    }
+}
+
+fn build_client_with_timeout(
+    connection: &ConnectionRuntime,
+    timeout_seconds: Option<u64>,
+) -> Result<Client, GatewayError> {
     provider_registry::validate_endpoint(&connection.provider_id, &connection.endpoint)
         .map_err(GatewayError::configuration)?;
     connection.transport.validate(&connection.endpoint).map_err(GatewayError::configuration)?;
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(timeout_seconds.clamp(5, 600)))
         .dns_resolver(Arc::new(ModelTargetResolver));
+    if let Some(seconds) = timeout_seconds {
+        builder = builder.timeout(Duration::from_secs(seconds.clamp(5, 600)));
+    }
     match connection.transport.network_mode.as_str() {
         "direct" => builder=builder.no_proxy(),
         "proxy" => builder=builder.no_proxy().proxy(reqwest::Proxy::all(connection.transport.proxy_url.as_deref().unwrap_or_default())
@@ -1807,6 +1972,10 @@ struct GatewayCliRequest {
     #[serde(default)]
     max_output_tokens: Option<u32>,
     #[serde(default)]
+    thinking_requested: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
     event_context: Option<GatewayEventContext>,
 }
 
@@ -1954,6 +2123,10 @@ fn run_cli_request_with_events(request: GatewayCliRequest, events: Option<Arc<Ga
     );
     gateway.events = events;
     gateway.expected_configuration_version = request.expected_configuration_version;
+    gateway.thinking_requested = request.thinking_requested.filter(|value|
+        ["auto", "off", "low", "medium", "high", "max"].contains(&value.as_str()));
+    gateway.thinking_level = request.thinking_level.filter(|value|
+        ["off", "low", "medium", "high", "max"].contains(&value.as_str()));
     match request.operation.as_str() {
         "validate_configuration" => gateway.validate_configuration(&request.configured_model_id),
         "generate" => gateway.generate_once(
@@ -2089,7 +2262,7 @@ mod tests {
         let gateway = ModelGateway::new(center());
         let mut payload = json!({"model":"private/exact","messages":[]});
         let profile = crate::connection_contract::CapabilityProfile { stream:"sse".into(), ..Default::default() };
-        let result = gateway.post_text_contract(&Client::new(), &url, &mut payload, None, "custom", Some(&profile));
+        let result = gateway.post_text_contract(&Client::new(), &url, &mut payload, None, "custom", Some(&profile), None);
         assert!(result.is_ok(), "the optional event observer must not disable stream decoding: {result:?}");
         assert_eq!(result.unwrap()["choices"][0]["message"]["content"], "complete answer");
         assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap()["stream"], true);
@@ -2105,17 +2278,33 @@ mod tests {
         let (url,receiver)=recorded_wire_server("text/event-stream",body);
         let endpoint=url.origin().ascii_serialization();
         let (center,id)=configured_custom(endpoint.clone(),None);
-        center.save_connection(SaveConnectionInput {transport:None,connection_id:"custom-local".into(),provider_id:"custom".into(),display_name:"Proxy".into(),region:"custom".into(),endpoint,enabled:true,protocol:Some("chat_completions".into()),capability_profile:Some(crate::connection_contract::CapabilityProfile {stream:"sse".into(),include_usage:true,usage:"openai".into(),output_parameter:"max_tokens".into(),output_limit:Some(2000),output_semantics:"visible_output_tokens_only".into(),upstream:"proxy".into(),..Default::default()})}).unwrap();
+        center.save_connection(SaveConnectionInput {transport:None,connection_id:"custom-local".into(),provider_id:"custom".into(),display_name:"Proxy".into(),region:"custom".into(),endpoint,enabled:true,protocol:Some("chat_completions".into()),capability_profile:Some(crate::connection_contract::CapabilityProfile {stream:"sse".into(),include_usage:true,usage:"openai".into(),output_parameter:"max_tokens".into(),output_limit:Some(200),output_semantics:"visible_output_tokens_only".into(),upstream:"proxy".into(),..Default::default()})}).unwrap();
         let mut gateway=ModelGateway::new(center).with_output_token_budget(Some(512));
         gateway.events=Some(Arc::new(GatewayEventSink::new(GatewayEventContext{protocol:"model-events-v1".into(),request_id:"test320".into(),run_id:"isolation".into(),stage_id:"financial-analyst".into(),generation:1,attempt_id:"one".into()}).unwrap()));
         let result=gateway.generate_once(&id,"full system","full source",true).unwrap();
         let wire=receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(wire["stream"],true); assert_eq!(wire["stream_options"]["include_usage"],true);
-        assert_eq!(wire["max_tokens"],512); assert!(wire.get("max_completion_tokens").is_none()); assert!(wire.get("response_format").is_none());
+        assert_eq!(wire["max_tokens"],200); assert!(wire.get("max_completion_tokens").is_none()); assert!(wire.get("response_format").is_none());
         assert_eq!(wire["messages"][1]["content"],"full source");
         assert_eq!(result.content,"完整材料"); assert_eq!(result.meta.cache_read_input_tokens,Some(80));
         assert_eq!(result.meta.usage_source,"endpoint_reported_upstream_unverified");
+        assert_eq!(result.meta.output_budget_tokens,Some(200));
+        assert_eq!(result.meta.output_budget_hard_limit_tokens,Some(200));
         assert_eq!(result.meta.output_budget_semantics.as_deref(),Some("visible_output_tokens_only"));
+        assert_eq!(serde_json::to_value(&result.meta).unwrap()["output_budget_hard_limit_tokens"],200);
+    }
+    #[test]
+    fn unbounded_connection_does_not_claim_an_unenforced_hard_limit_341() {
+        let (center, id) = configured_custom("https://example.invalid/v1".into(), None);
+        let mut model = center.configured_model_runtime(&id).unwrap();
+        model.capability_profile = Some(crate::connection_contract::CapabilityProfile {
+            output_parameter: "unknown".into(), output_limit: Some(200),
+            allow_unbounded_output: true, ..Default::default()
+        });
+        let gateway = ModelGateway::new(center);
+        let mut meta = gateway.result(&model, "{}".into(), None).meta;
+        apply_output_budget_hard_limit_receipt(&mut meta, &model);
+        assert_eq!(meta.output_budget_hard_limit_tokens, None);
     }
     #[test]
     fn connection_auth_failure_pauses_later_work_without_another_wire_320() {
@@ -2789,6 +2978,8 @@ mod tests {
             image_base64: "unused".into(),
             wire_contract: String::new(),
             max_output_tokens: None,
+            thinking_requested: None,
+            thinking_level: None,
             event_context: None,
         };
         assert_eq!(
@@ -2826,6 +3017,31 @@ mod tests {
         let request: GatewayCliRequest = serde_json::from_value(zero).unwrap();
         let error = run_cli_request(request).unwrap_err();
         assert_eq!(error.code, "MODEL_GATEWAY_PROTOCOL_ERROR");
+    }
+
+    #[test]
+    fn research_thinking_is_sent_only_on_a_declared_chat_route() {
+        let response = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        for (declaration, expected) in [(None, None), (Some("deepseek_chat"), Some("high"))] {
+            let (endpoint, receiver) = recorded_wire_server("application/json", response.into());
+            let (center, model_id) = configured_custom(endpoint.to_string(), None);
+            let mut model = center.configured_model_runtime(&model_id).unwrap();
+            model.capability_profile = Some(crate::connection_contract::CapabilityProfile {
+                source: "user".into(), output_parameter: "max_tokens".into(),
+                thinking_protocol: declaration.map(str::to_owned), ..Default::default()
+            });
+            let mut gateway = ModelGateway::new(center).with_output_token_budget(Some(4096));
+            gateway.thinking_requested = Some("auto".into());
+            gateway.thinking_level = Some("high".into());
+            let result = gateway.generate_openai_compatible(
+                &Client::new(), &model, None, "system", "evidence", false, false,
+            ).unwrap();
+            let wire = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(wire["reasoning_effort"].as_str(), expected);
+            assert_eq!(wire.pointer("/thinking/type").and_then(Value::as_str), expected.map(|_| "enabled"));
+            assert_eq!(result.meta.thinking_requested.as_deref(), Some("auto"));
+            assert_eq!(result.meta.thinking_sent.as_deref(), expected);
+        }
     }
 
     #[test]
@@ -2949,6 +3165,10 @@ mod tests {
                     assert_eq!(result.meta.output_budget_semantics, None);
                 }
             }
+            assert_eq!(result.meta.output_budget_hard_limit_tokens, None, "{provider}/{model_id}");
+            assert!(serde_json::to_value(&result.meta).unwrap()
+                .get("output_budget_hard_limit_tokens")
+                .is_none(), "preset output budgets must not be reported as explicit hard caps: {provider}/{model_id}");
         }
 
         let (endpoint, receiver) = recorded_wire_server(
@@ -3010,6 +3230,8 @@ mod tests {
             image_base64: String::new(),
             wire_contract: String::new(),
             max_output_tokens: None,
+            thinking_requested: None,
+            thinking_level: None,
             event_context: None,
         };
         assert_eq!(
@@ -3347,5 +3569,56 @@ mod tests {
         for address in ["169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "ff02::1"] {
             assert!(!provider_registry::allowed_model_ip(address.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn substantive_stream_frames_refresh_the_phase_wait_346() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut input = [0; 4096];
+            let _ = socket.read(&mut input).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: phase-346\r\nConnection: close\r\n\r\n").unwrap();
+            for part in ["{\"", "ok\":", "true}"] {
+                std::thread::sleep(Duration::from_millis(160));
+                let event = json!({"choices":[{"index":0,"delta":{"content":part}}]});
+                writeln!(socket, "data: {event}\n").unwrap();
+                socket.flush().unwrap();
+            }
+            socket.write_all(b"data: [DONE]\n\n").unwrap();
+        });
+        let gateway = ModelGateway::new(center());
+        let url = reqwest::Url::parse(&endpoint).unwrap();
+        let mut payload = json!({"messages":[{"role":"user","content":"source"}]});
+        let profile = crate::connection_contract::CapabilityProfile::compatible_default("chat_completions");
+        let started = Instant::now();
+        let result = gateway.post_text_contract(&Client::new(), &url, &mut payload, None,
+            "custom", Some(&profile), Some(Duration::from_millis(400))).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(480));
+        assert_eq!(result.pointer("/choices/0/message/content"), Some(&json!("{\"ok\":true}")));
+        assert_eq!(result.get("_openthesis_provider_request_id"), Some(&json!("phase-346")));
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn openai_usage_inclusion_and_conflict_are_independent_of_output_cap_346() {
+        let (center, id) = configured_custom("http://127.0.0.1:9".into(), None);
+        let runtime = center.configured_model_runtime(&id).unwrap();
+        let mut meta = ModelGateway::new(center).result(&runtime, String::new(), Some("length".into())).meta;
+        meta.usage_contract = Some("openai".into());
+        meta.output_budget_semantics = Some("unknown".into());
+        meta.apply_usage(&json!({"usage":{"completion_tokens":5120,"completion_tokens_details":{
+            "reasoning_tokens":5120,"text_tokens":0},"prompt_tokens_details":{"cached_tokens":0}}}));
+        assert_eq!(meta.reasoning_in_output, Some(true));
+        assert_eq!(meta.answer_tokens, Some(0));
+        assert_eq!(meta.cache_read_input_tokens, Some(0));
+        assert_eq!(meta.usage_conflict, None);
+        let mut conflict = meta.clone();
+        conflict.reasoning_in_output = None;
+        conflict.apply_usage(&json!({"usage":{"completion_tokens":5120,"completion_tokens_details":{
+            "reasoning_tokens":5120,"text_tokens":1}}}));
+        assert_eq!(conflict.reasoning_in_output, None);
+        assert_eq!(conflict.usage_conflict.as_deref(), Some("output_details_exceed_reported_total"));
     }
 }

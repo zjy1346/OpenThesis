@@ -21,6 +21,7 @@ from ..resilience.strategies import CandidateResult, Strategy, StrategyRegistry
 from ..resilience.payloads import load_payload
 from .checkpoints import SCHEMA, candidate_checkpoint, completed_checkpoint, checkpoint_artifact_id
 from .executor import StageResult, StageValidation
+from . import verification_cache
 
 
 SCHEMA_STATEMENTS = (
@@ -36,10 +37,12 @@ class DurableStageVerifier:
     """Revalidate saved content without another call or an implicit publication."""
 
     def __init__(self, store: Any, run_id: str, *, cancel_check: Callable[[], bool] | None = None,
-                 request_generations: dict[str, int] | None = None):
+                 request_generations: dict[str, int] | None = None, validation_policy_version: str = ""):
         self.store, self.run_id = store, run_id
         self.cancel_check = cancel_check or (lambda: False)
         self.request_generations = dict(request_generations or {})
+        self.validation_policy_version = validation_policy_version
+        self.cache_hits = 0
 
     def _check_request_generation(self, db, stage_id):
         if stage_id not in self.request_generations:
@@ -62,6 +65,18 @@ class DurableStageVerifier:
             ).fetchone()
             if active and active["lease_until"] > time.time():
                 raise RecoveryConflict("RECOVERY_TARGET_BUSY")
+            if self.cancel_check():
+                raise RecoveryConflict("RECOVERY_CANCELLED")
+            proof_revision = verification_cache.revision(db, self.run_id)
+            revocations_before = verification_cache.revocation_ids(db, self.run_id)
+            key = verification_cache.cache_key(spec, stage_input, candidate_hash, fingerprint,
+                self.validation_policy_version, proof_revision)
+            cached = verification_cache.read(db, self.run_id, spec.stage_id, key) if self.validation_policy_version else None
+            if (cached is not None and cached.stage_identity == spec.identity and cached.stage_id == spec.stage_id
+                    and cached.input_digest == stage_input and cached.candidate_digest == candidate_hash
+                    and cached.execution_fingerprint == fingerprint):
+                self.cache_hits += 1
+                return cached
             prior = db.execute(
                 "SELECT * FROM stage_verification_snapshots WHERE run_id=? AND target=?",
                 (self.run_id, target),
@@ -99,6 +114,8 @@ class DurableStageVerifier:
                     or digest(verified.candidate) != candidate_hash):
                 raise RecoveryConflict("RECOVERY_STAGE_COMMIT_CONTRACT_INVALID")
             committed_payload = completed_checkpoint(verified)
+            if spec.stage_id in self.request_generations:
+                committed_payload["generation"] = self.request_generations[spec.stage_id]
             artifact_id = checkpoint_artifact_id(plan.run_id, committed_payload)
             encoded = canonical_json(committed_payload)
             existing = db.execute("SELECT payload_json FROM artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
@@ -163,14 +180,24 @@ class DurableStageVerifier:
             plan, expected_generation=generation, plan_hash=plan.plan_hash,
             authorization=AuthorizationScope(),
         )
+        def memo(result):
+            if self.validation_policy_version and not self.cancel_check():
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self._check_request_generation(db, spec.stage_id)
+                    if (verification_cache.revision(db, self.run_id) == proof_revision
+                            or (verification_cache.revocation_ids(db, self.run_id) == revocations_before
+                                and verification_cache.stage_proofs_consistent(db, self.run_id, result))):
+                        verification_cache.save(db, self.run_id, result, key)
+            return result
         if ("result" in result_holder
                 and (not result_holder["result"].validation.passed
                      or outcome.get("state") in {RecoveryState.COMMITTED, RecoveryState.PARTIAL_COMMITTED})):
-            return result_holder["result"]
+            return memo(result_holder["result"])
         if outcome.get("state") in {RecoveryState.COMMITTED, RecoveryState.PARTIAL_COMMITTED}:
             # A read/resume still invokes the current business validator; the
             # stored committed state is never sufficient to admit facts.
-            return verify_local(deepcopy(candidate))
+            return memo(verify_local(deepcopy(candidate)))
         return StageResult(spec.stage_id, spec.identity, stage_input, deepcopy(candidate),
                            StageValidation(False, state="needs_action", issues=(outcome.get("diagnostic_code", "STAGE_RECOVERY_UNAVAILABLE"),)),
                            candidate_hash, outcome.get("diagnostic_code", "STAGE_RECOVERY_UNAVAILABLE"),

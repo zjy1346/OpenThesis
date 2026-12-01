@@ -44,11 +44,17 @@ class CollectionPolicy:
     phase_timings: dict[str, Any] | None = None
 
 
-def _disclosed_optional_concepts(subject, filing, candidates) -> frozenset[str]:
+def _disclosed_optional_concepts(subject, filing, candidates, evidence=()) -> frozenset[str]:
     """Observed current original cells, not a wish-list of absent fields."""
     wanted = CoveragePlanner().plan(subject).optional_concepts | frozenset({"parent_net_income", "total_equity"})
     identities = {subject.cik, subject.security_id}
-    return frozenset(candidate.fact.concept for candidate in candidates
+    observed_rows = {ref.title.removeprefix("disclosed_optional:") for ref in evidence
+        if ref.evidence_id.startswith("disclosed-optional:") and ref.title.startswith("disclosed_optional:")
+        and filing.company_cik in identities
+        and ref.document_id == filing.document_id and ref.content_hash == filing.content_hash
+        and ref.content_hash and ref.source_url == filing.source_url and ref.locator.startswith("page:")
+        and ref.excerpt}
+    return frozenset((observed_rows & wanted) | {candidate.fact.concept for candidate in candidates
         if candidate.fact.concept in wanted and candidate.fact.company_cik in identities
         and candidate.fact.accession_number == filing.accession_number
         and candidate.fact.end_date == filing.period_end
@@ -58,7 +64,7 @@ def _disclosed_optional_concepts(subject, filing, candidates) -> frozenset[str]:
         and any(ref.document_id == filing.document_id and ref.content_hash == filing.content_hash
                 and bool(ref.content_hash) and ref.source_url == filing.source_url
                 and ref.excerpt == candidate.fact.raw_text and ref.locator == f"page:{candidate.fact.source_page}"
-                for ref in candidate.evidence))
+                for ref in candidate.evidence)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,7 +544,7 @@ class FinancialCandidatePipeline:
         for filing in filings:
             observed = _disclosed_optional_concepts(subject, filing, tuple(
                 candidate for batch in collection.batches_by_document.get(filing.document_id, ())
-                for candidate in batch.candidates))
+                for candidate in batch.candidates), collection.evidence)
             # Independently proven source cells outside the selected display
             # cohort/currency remain valid observations; selecting a research
             # lane is not an extraction failure or permission to upload again.
@@ -803,7 +809,7 @@ class FinancialCandidatePipeline:
                 concept for concept in required_concepts
                 if not concepts_cover_profile(primary_concepts, (concept,))
             }
-            missing.update(_disclosed_optional_concepts(subject, filing, primary_candidates) - primary_concepts)
+            missing.update(_disclosed_optional_concepts(subject, filing, primary_candidates, primary_refs) - primary_concepts)
             if missing and gap_stages:
                 gap = GapResolver().resolve(
                     subject,

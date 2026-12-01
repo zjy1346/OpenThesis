@@ -59,6 +59,8 @@ def stage_flow(result, sources, *, generation: int, request_rows=()) -> dict[str
         "candidate_available": result.has_candidate,
         "parsed_leaf_count": len(paths), "parsed_leaf_paths": paths[:512], "path_display_limit": 512,
         "accepted_nodes": len(nodes),
+        "accepted_section_ids": sorted({node["section_id"] for node in nodes.values()
+                                        if isinstance(node.get("section_id"), str)}),
         "accepted_by_role": dict(roles), "reductions": reductions}
 
 
@@ -70,9 +72,13 @@ def report_flow(artifacts, visible_sections) -> dict[str, Any]:
         content = artifact.get("content") if isinstance(artifact, dict) else None
         if artifact.get("artifact_type") == "stage-content-flow" and isinstance(content, dict) and content.get("schema") == VERSION:
             stages[str(content["stage_id"])] = content
+    displayed = {section.get("section_id") for section in visible_sections if section.get("is_visible")}
+    for stage, content in stages.items():
+        stages[stage] = {**content, "accepted_sections_without_visible_chapter": sorted(
+            set(content.get("accepted_section_ids", ())) - displayed)}
     roles = Counter(item.get("role", "unknown") for section in visible_sections
         for item in section.get("content_semantics", ()) if item.get("role") not in {"notice", "unknown"}
-        and item.get("validation_state") in {"verified", "assumption"})
+        and item.get("validation_state") in {"verified", "assumption", "labelled"})
     return {"schema": VERSION, "latest_stage_attempts": list(stages.values()),
         "presented_semantic_nodes": sum(roles.values()), "presented_by_role": dict(roles),
         "counting_note": "Attempt leaves, proof nodes and rendered nodes are different units; counts are not a completeness score."}

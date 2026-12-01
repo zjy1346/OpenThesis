@@ -23,11 +23,13 @@ _INTEGER_META = frozenset({"credential_version", "connection_configuration_versi
     "model_configuration_version", "configuration_version", "content_length",
     "free_verified_at", "timeout_seconds", "input_tokens", "output_tokens",
     "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens", "answer_tokens",
-    "output_budget_tokens", "http_status"})
+    "output_budget_tokens", "output_budget_hard_limit_tokens", "http_status"})
 _OPTIONAL_USAGE_META = frozenset({"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "reasoning_tokens", "answer_tokens"})
 _STRING_META = frozenset({"configured_model_id", "connection_id", "provider_id", "model_id",
     "alias", "endpoint_host", "finish_reason", "billing_class", "free_source_url", "refusal",
-    "output_budget_wire_field", "output_budget_semantics", "usage_source", "usage_contract", "transport_observation", "provider_request_id"})
+    "output_budget_wire_field", "output_budget_semantics", "usage_source", "usage_contract",
+    "thinking_requested", "thinking_sent",
+    "usage_conflict", "transport_observation", "provider_request_id"})
 _USAGE_ALIASES = {
     "input_tokens": "input_tokens", "prompt_tokens": "input_tokens",
     "output_tokens": "output_tokens", "completion_tokens": "output_tokens",
@@ -52,7 +54,8 @@ _USAGE_DETAIL_GROUPS = {
         "cache_creation_tokens": "cache_write_input_tokens",
     },
     "output_tokens_details": {"reasoning_tokens": "reasoning_tokens", "answer_tokens": "answer_tokens"},
-    "completion_tokens_details": {"reasoning_tokens": "reasoning_tokens", "answer_tokens": "answer_tokens"},
+    "completion_tokens_details": {"reasoning_tokens": "reasoning_tokens", "answer_tokens": "answer_tokens",
+                                  "text_tokens": "answer_tokens"},
 }
 
 
@@ -102,6 +105,12 @@ def redact_response_text(text: str) -> tuple[str, list[dict]]:
 def gateway_received_response(text: str, metadata: Any, parse, *, expected_model_id: str,
                               expected_connection_id: str) -> ModelResponse:
     safe_text, issues = redact_response_text(text)
+    envelope = received_response({}, metadata, expected_model_id=expected_model_id,
+        expected_connection_id=expected_connection_id)
+    envelope.receipt["raw_content_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    envelope.receipt["received_bytes"] = len(text.encode("utf-8"))
+    from .received_candidates import announce_text
+    announce_text(safe_text, envelope.receipt, [*envelope.diagnostics, *issues])
     result = received_response(parse(safe_text), metadata,
         expected_model_id=expected_model_id, expected_connection_id=expected_connection_id)
     result.diagnostics.extend(issues)
@@ -168,10 +177,12 @@ def _normalize_usage(value: Any, receipt: dict, issues: list[dict]) -> None:
         if nested is not None and not (type(nested) is int and nested >= 0):
             issues.append({"code": "MODEL_RESPONSE_META_TYPE_INVALID", "path": path})
             return
-        if name not in receipt["metadata"]:
-            # Direct normalized metadata, when supplied by the host adapter,
-            # takes precedence over a provider's nested raw usage object.
+        previous = receipt["metadata"].get(name)
+        if previous is None:
             receipt["metadata"][name] = nested
+        elif nested is not None and previous != nested:
+            receipt["metadata"]["usage_conflict"] = "conflicting_usage_counters"
+            issues.append({"code": "MODEL_RESPONSE_USAGE_CONFLICT", "path": path})
 
     def isolate(name: Any, path: str, *, secret: bool = False) -> None:
         issues.append({"code": "MODEL_RESPONSE_SECRET_FIELD_ISOLATED" if secret else
@@ -229,7 +240,7 @@ def received_response(content: dict, metadata: Any, *, expected_model_id: str = 
             else:
                 issues.append({"code": "MODEL_RESPONSE_META_TYPE_INVALID", "path": path})
         elif name in _INTEGER_META:
-            if value is None and (name in {"free_verified_at", "output_budget_tokens"} or name in _OPTIONAL_USAGE_META):
+            if value is None and (name in {"free_verified_at", "output_budget_tokens", "output_budget_hard_limit_tokens"} or name in _OPTIONAL_USAGE_META):
                 receipt["metadata"][name] = None
             elif type(value) is int and value >= 0:
                 receipt["metadata"][name] = value
@@ -265,6 +276,17 @@ def received_response(content: dict, metadata: Any, *, expected_model_id: str = 
                 issues.append({"code": "MODEL_RESPONSE_OPTIONAL_META_LIMIT", "path": path})
     if "usage" in metadata:
         _normalize_usage(metadata["usage"], receipt, issues)
+    normalized = receipt["metadata"]
+    total = normalized.get("output_tokens")
+    if total is not None and (normalized.get("reasoning_in_output") is True
+                              or normalized.get("usage_contract") == "openai"):
+        if (normalized.get("reasoning_tokens") or 0) + (normalized.get("answer_tokens") or 0) > total:
+            normalized["usage_conflict"] = "output_details_exceed_reported_total"
+        if normalized.get("usage_contract") == "openai" and not normalized.get("usage_conflict"):
+            normalized["reasoning_in_output"] = True
+    if normalized.get("usage_conflict"):
+        normalized["reasoning_in_output"] = None
+        issues.append({"code": "MODEL_RESPONSE_USAGE_CONFLICT", "path": "$.receipt.metadata.usage"})
     for name, expected in (("configured_model_id", expected_model_id),
                            ("connection_id", expected_connection_id)):
         if expected and name in metadata and metadata[name] != expected:

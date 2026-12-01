@@ -298,11 +298,12 @@ class JsonLineServer:
             if model is not None and not isinstance(model, dict):
                 raise ValueError("model must be an object")
             return self.service.retry_research_model_stages(run_id, model, budget_only=params.get("budget_only", False), **client_identity)
-        if method == "research.revalidate_saved":
+        if method in {"research.revalidate_saved", "research.review_saved"}:
             run_id = params.get("run_id")
             if not isinstance(run_id, str) or not run_id:
                 raise ValueError("run_id is required")
-            return self.service.revalidate_saved_research(run_id, **client_identity)
+            operation = self.service.review_saved_research if method == "research.review_saved" else self.service.revalidate_saved_research
+            return operation(run_id, **client_identity)
         if method == "research.retry_growth":
             run_id = params.get("run_id")
             model = params.get("model")
@@ -403,7 +404,14 @@ def main(argv: list[str] | None = None) -> int:
             reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OpenThesis desktop sidecar")
     parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--check-runtime-components", action="store_true",
+                        help="Check bundled PDF/image/locale/trust backends locally; no database or network")
     args = parser.parse_args(argv)
+    if args.check_runtime_components:
+        from .runtime_components import check_components
+        result = check_components()
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["passed"] else 1
     last_progress = None
     def progress(stage, completed=None, total=None):
         nonlocal last_progress

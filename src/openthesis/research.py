@@ -9,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from copy import deepcopy
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
@@ -38,9 +38,13 @@ from .model_scheduler import shared_model_scheduler
 from .storage import Storage
 from .storage_research_publication import ResearchPublicationConflict, ResearchPublicationSnapshot
 from .research_continuity import StageAttempt, StageOutcome
-from .research_materials import route_materials, prompt_materials, insufficient_material_result, canonical_request_materials
+from .research_materials import (route_materials, prompt_materials, insufficient_material_result,
+                                 canonical_request_materials, request_findings)
 from .research_coverage import CONTRACT_VERSION as RESEARCH_COVERAGE_VERSION, ResearchCoverageContract, prompt_contract as coverage_prompt_contract, obligation_production_plan
-from .research_execution.registry import SOURCE_ANALYSIS_STAGES, StageRegistry, standard_model_registry
+from .research_execution.registry import (
+    SOURCE_ANALYSIS_STAGES, StageRegistry, compact_official_registry, is_compact_official_run,
+    standard_model_registry,
+)
 from .research_execution.model import (
     ModelStageCancelled,
     ModelStageExecutor,
@@ -269,17 +273,31 @@ def _compile_agent_prompt_bundle(
             return [stable_record(item) for item in value]
         return value
 
-    from .research_execution.source_compiler import compiled_source_package
+    from .research_execution.source_compiler import compiled_source_package, compact_record_tree, read_source_context
+    from .research_execution.reference_aliases import iter_citations
+    findings = request_findings(prior_artifacts)
+    citations = list(iter_citations(findings))
     packet_context, packet_registry, source_packet, common_core, late_sources, reading_assignment = compiled_source_package(
-        context_json, role, _collect_evidence_ids(prior_artifacts),
+        context_json, role, set(_collect_evidence_ids(findings)) | {identity for _, identity in citations},
         reading_lane=prior_artifacts.get("source_research_lane"))
+    dossier_obj = findings.get("research_dossier")
+    if isinstance(dossier_obj, dict) and isinstance(dossier_obj.get("metrics"), list) and dossier_obj["metrics"]:
+        raw_metrics = read_source_context(context_json).get("metrics")
+        dossier_metrics = dossier_obj["metrics"]
+        if (isinstance(packet_context, dict) and "metrics" in packet_context and isinstance(raw_metrics, list)
+                and len(dossier_metrics) <= len(raw_metrics)
+                and dossier_metrics == [{key: row[key] for key in sorted(row)} if isinstance(row, dict) else row
+                                        for row in raw_metrics[:len(dossier_metrics)]]):
+            dossier_obj["metrics"] = [
+                {"request_path_ref": ["research_context", "metrics", index]}
+                for index in range(len(dossier_metrics))
+            ]
     compiled_sources = (packet_context, packet_registry)
     # Keep the existing material sections and list ordering (which can encode
     # source/role priority). Canonicalize mapping keys only, without dropping
     # fields, changing independent agents or inventing a paid cache prewarm.
-    from .research_execution.executor import dependency_findings
     materials, stage_findings, material_registry = canonical_request_materials(
-        {}, dependency_findings(prior_artifacts), compiled_sources=compiled_sources)
+        {}, findings, compiled_sources=compiled_sources)
     # Role-specific adequacy metadata varies between agents, while the rest of
     # this context is shared. Keep the shared factual material in the longest
     # possible common prefix by placing this metadata after it.
@@ -304,6 +322,19 @@ def _compile_agent_prompt_bundle(
         "assigned_research_obligations": obligation_production_plan(role),
         "reading_assignment": reading_assignment,
     }
+    compact_output = prior_artifacts.get("compact_output_contract")
+    if isinstance(compact_output, dict):
+        prompt_payload["compact_output_contract"] = deepcopy(compact_output)
+        prompt_payload["task_instructions"] += (
+            "\nFor this official multi-duty analysis the compact_output_contract defines the required response shape. "
+            "Put each supported section and that duty's own claims inside assigned_role_outputs. "
+            "Explain facts and causal reasoning in structured sections, with direct source citations.")
+    depth_contract = prior_artifacts.get("research_depth_contract")
+    if isinstance(depth_contract, dict):
+        prompt_payload["research_depth_contract"] = deepcopy(depth_contract)
+        for key in ("admitted_financial_history", "comparable_periods", "local_research_questions"):
+            if key in read_source_context(context_json):
+                prompt_payload["research_context"][key] = compact_record_tree(read_source_context(context_json)[key])
     if late_sources:
         prompt_payload["late_evidence"] = late_sources
     prompt_payload["reading_assignment"]["request_contract"] = {
@@ -369,6 +400,19 @@ def _compile_agent_prompt_bundle(
             "agent", "task_instructions", "assigned_research_obligations", "sectional_delivery", "output_schema")}}
     from .research_execution.reference_aliases import encode_references, reference_aliases, supplied_bindings, RequestReferenceError
     prompt_payload = relocate_source_paths(prompt_payload)
+    # Static source lanes are placed first. Share long identical occurrences
+    # in the fully placed late originals, repair contexts and findings too.
+    # The reference resolver expands tables before following logical paths.
+    from .research_materials import intern_request_values
+    if "late_evidence" in prompt_payload:
+        prompt_payload["late_evidence"] = compact_record_tree(prompt_payload["late_evidence"])
+    reading = prompt_payload.get("reading_assignment")
+    if isinstance(reading, dict) and "current_research_state" in reading:
+        reading["current_research_state"] = compact_record_tree(reading["current_research_state"])
+    source_lanes = {"common_core", "material_registry", "research_context",
+                    "prior_artifacts", "late_evidence", "reading_assignment"}
+    prompt_payload.update(intern_request_values(
+        {key: value for key, value in prompt_payload.items() if key in source_lanes}))
     all_bindings = reference_aliases(context_json)
     encoded_payload = encode_references(prompt_payload, all_bindings)
     try:
@@ -379,11 +423,27 @@ def _compile_agent_prompt_bundle(
             ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         error.request_outline = request_outline(encoded_payload)
         raise
-    user_prompt = json.dumps(
-        encode_references(prompt_payload, physical_bindings),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    if citations:
+        provided = set(physical_bindings.values())
+        # Use locations in the final dependency tree; no validation-node
+        # offset from a previous projection participates in source identity.
+        missing = {}
+        for path, identity in iter_citations(prompt_payload.get("prior_artifacts")):
+            if path == ("source_evidence_ids",):
+                continue  # The aggregate is not a claim.
+            if identity not in provided:
+                missing.setdefault(path, set()).add(identity)
+        if missing:
+            reading = prompt_payload.setdefault("reading_assignment", {})
+            reading["citation_gaps"] = [
+                {"finding_path": list(path[:-1]), "unavailable_source_ids": sorted(ids)}
+                for path, ids in missing.items()]
+            reading["citation_gap_policy"] = (
+                "Unavailable identifiers are not citations. Treat the affected premise as pending unless "
+                "independently supported by a supplied original; preserve other supported conclusions.")
+    from .research_execution.compiled_prompt import encode_prompt
+    user_prompt = encode_prompt(encode_references(prompt_payload, physical_bindings),
+                                verified_source_bindings=physical_bindings)
     system_prompt = CORE_SYSTEM_PROMPT + "\n" + language_instruction
     if role == "research-synthesizer-repair":
         system_prompt += "\n\n" + role_prompt
@@ -567,6 +627,9 @@ def _deduplicate_source_context(context_json, stage=None, *, mode="direct", part
 def _stage_input_digest(context_json: str, prior_artifacts: dict[str, Any], *,
                         role_id: str | None = None, output_schema: str | None = None) -> str:
     from .research_execution.source_compiler import FrozenSourceContext
+    from .research_materials import intern_request_values
+    # Digest a bounded serialization of possibly shared logical trees.
+    prior_artifacts = intern_request_values(prior_artifacts)
     if isinstance(context_json, FrozenSourceContext):
         # Same sorted JSON identity, streamed without re-parsing/encoding the
         # original material at every stage.
@@ -1225,6 +1288,11 @@ _SYNTHESIS_OUTPUT_CONTRACT = ModelOutputContract("research-report-shape-v1", tup
 def _agent_output_contract(role: str, output_schema: str | None) -> ModelOutputContract | None:
     # Known final-report roles may use the generic registered OT artifact URI.
     # Diagnostic/custom schemas are not silently replaced by the report schema.
+    if role == "research-synthesizer" and output_schema == "research-brief-v1":
+        from .report_readiness import BRIEF_REPORT_SECTIONS
+        return ModelOutputContract(output_schema, tuple(
+            OutputField(name, ("array",) if name == "claims" else ("string", "object", "array"))
+            for name in BRIEF_REPORT_SECTIONS))
     if role == "research-synthesizer" and output_schema in {
         None, "research-report-v1", "ot://openthesis/agent-artifact/1",
     }:
@@ -1237,8 +1305,11 @@ def validate_research_synthesis(
     available_evidence: set[str],
     language: str = "zh-CN",
     evidence_records: dict[str, dict[str, Any]] | None = None,
-    *, coverage_context: ResearchContext | None = None,
+    *, coverage_context: ResearchContext | None = None, intensity: str = "standard",
+    allow_method_restrictions: bool = False,
 ) -> dict[str, Any]:
+    from .research_assertions import local_research_proofs
+    local_research = local_research_proofs()
     claims = output.get("claims")
     verification = verify_agent_output(
         ({**output, "claims": _collect_stage_claims(output)}
@@ -1252,7 +1323,14 @@ def validate_research_synthesis(
         )
         verification["section_validation"] = section_audit
         verification["trusted_report"] = _supported
-        if section_audit["quarantined_paths"]:
+        if local_research:
+            attempts = verification
+            verification = verify_agent_output({"claims": _supported.get("claims", []),
+                "structured_output_valid": attempts["structured_output_valid"]},
+                available_evidence, language, evidence_records)
+            verification.update(section_validation=section_audit, trusted_report=_supported,
+                withdrawn_factual_claims=attempts["unsupported_fact_count"])
+        elif section_audit["quarantined_paths"]:
             verification["issues"].append(
                 "Some report content lacks independent section evidence"
                 if normalize_language(language) == EN else "部分报告内容缺少独立章节证据支持"
@@ -1264,9 +1342,11 @@ def validate_research_synthesis(
         and verification.get("unsupported_fact_count", 0) == 0
     )
     english = normalize_language(language) == EN
+    from .report_readiness import BRIEF_REPORT_SECTIONS
+    required = BRIEF_REPORT_SECTIONS if intensity == "brief" else _REQUIRED_SYNTHESIS_SECTIONS
     missing = sorted(
         key
-        for key in _REQUIRED_SYNTHESIS_SECTIONS
+        for key in required
         if key not in output or output.get(key) in (None, "", [])
     )
     if missing:
@@ -1289,8 +1369,11 @@ def validate_research_synthesis(
         metrics=coverage_context.metrics, valuation=coverage_context.valuation,
         company=coverage_context.company.to_dict(),
         financial_period_coverage=coverage_context.financial_period_coverage,
+        intensity=intensity,
+        allow_method_restrictions=allow_method_restrictions,
     ) if coverage_context is not None else None)
-    readiness = assess_report_readiness(output, verification, coverage=coverage)
+    readiness = assess_report_readiness(verification.get("trusted_report", output) if local_research else output,
+                                       verification, coverage=coverage, intensity=intensity)
     verification["report_readiness"] = readiness.to_dict()
     if not readiness.complete:
         verification["issues"].append(
@@ -1335,17 +1418,25 @@ def _supported_research_fields(
         return verify_agent_output({"claims": claims}, available, language, records)
 
     numeric_gaps = {}
+    prose_cache: dict[tuple[str, tuple[str, ...]], Any] = {}
     def prose(text, refs):
+        cache_key = (text, tuple(refs))
+        if cache_key in prose_cache:
+            return prose_cache[cache_key]
         cited = [records[ref] for ref in refs if ref in records]
         from .research_numeric_assertions import disclosure_quantity_conflicted
         if disclosure_quantity_conflicted(text, cited):
+            prose_cache[cache_key] = "contradicted"
             return "contradicted"
         conflict_candidates = cited or list(records.values())
         years = set(re.findall(r"(?:19|20)\d{2}", text))
         targeted = [record for record in conflict_candidates if record.get("kind") == "financial_fact"
                     and (str(record.get("fiscal_year")) in years or not years and bool(cited))
                     and _claim_targets_record({}, text, record)]
-        if targeted and not numeric_prose_supported(text, targeted):
+        targeted_supported = None
+        if targeted:
+            targeted_supported = numeric_prose_supported(text, targeted)
+        if targeted and not targeted_supported:
             # A missing source is not a proof of error. Only an unambiguous
             # same-concept, explicitly same-year financial target can establish
             # a numeric conflict here; other statements stay pending.
@@ -1354,24 +1445,31 @@ def _supported_research_fields(
                         row.get("start_date"), row.get("end_date")) for row in targeted}
             if (len(targets) == 1 and (not years or years == {str(targeted[0].get("fiscal_year"))})
                     and _has_numeric_fact_assertion({"text": text})):
+                prose_cache[cache_key] = "contradicted"
                 return "contradicted"
-        if not numeric_prose_supported(text, cited):
+        cited_supported = targeted_supported if (targeted_supported is not None and len(targeted) == len(cited) and targeted == cited) else numeric_prose_supported(text, cited)
+        if not cited_supported:
             from .research_section_validation import content_digest
             key = content_digest(text)
             numeric_gaps[key] = {"body_sha256": key, "evidence_ids": list(refs),
                                  "code": "CONTENT_NUMERIC_PREMISE_UNVERIFIED"}
+            prose_cache[cache_key] = False
             return False  # Conflict detection alone never grants source support.
         state = _claim_text_support_state({"kind": "inference", "text": text,
                                           "evidence_ids": refs}, cited)
         if state == "contradicted":
+            prose_cache[cache_key] = "contradicted"
             return "contradicted"
         if state == "text_supported":
+            prose_cache[cache_key] = True
             return True
         # Mentioning a metric name is not proof of the surrounding analysis.
         # Structured facts are now available to the same semantic session;
         # numeric assertions additionally pass the deterministic checks above.
         from .research_assertions import source_bound_analysis
-        return "source_bound_analysis" if source_bound_analysis(text, refs) else False
+        outcome = "source_bound_analysis" if source_bound_analysis(text, refs) else False
+        prose_cache[cache_key] = outcome
+        return outcome
 
     from .research_assertions import ensure_assertion_session
     with ensure_assertion_session():
@@ -1676,9 +1774,12 @@ def _synthesis_prior_artifacts(
         "counter_analysis": skeptic,
         "forecast": forecast,
     }
+    if isinstance(dossier, dict) and dossier.get("dependency_gaps"):
+        values["upstream_gaps"] = dossier["dependency_gaps"]
+    values = request_findings(values)
     evidence_ids = _collect_evidence_ids(values)
     values["source_evidence_ids"] = evidence_ids
-    return _lossless_synthesis_value(values, _path=("prior_artifacts",))
+    return values
 
 
 def _synthesis_lineage(
@@ -1769,6 +1870,8 @@ def _partition_synthesis_context(
     capability: ProviderContextCapability,
     *,
     input_overhead_bytes: int = 0,
+    combine_small_groups: bool = False,
+    material_registry: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Make individually bounded, lossless named JSON-boundary payloads.
 
@@ -1777,18 +1880,32 @@ def _partition_synthesis_context(
     dict/list boundaries, so one large section cannot force an unsafe
     all-or-nothing request.  Atomic strings are never clipped.
     """
+    from .research_execution.source_compiler import coverage_material_registry
+    registry_sizes = {key: _synthesis_json_bytes(key) + 1 + _synthesis_json_bytes(value)
+                      for key, value in (material_registry or {}).items()}
+
+    def bytes_for(value):
+        if material_registry:
+            keys = coverage_material_registry(value, material_registry)
+            if keys:
+                registry_size = 2 + sum(registry_sizes[key] for key in keys) + len(keys) - 1
+                return _synthesis_json_bytes(value) + registry_size + len(',"material_registry":')
+        return _synthesis_json_bytes(value)
+
     limit = capability.max_input_bytes - max(0, input_overhead_bytes)
     if limit < 1:
         raise SynthesisContextLimitError(
             [{"name": "agent-envelope", "bytes": input_overhead_bytes}],
             capability.max_input_bytes,
         )
-    if _synthesis_json_bytes(projected) <= limit:
+    if bytes_for({"name": "complete", "content": projected}) <= limit:
         return [{"name": "complete", "content": projected}]
 
     parts: list[dict[str, Any]] = []
     for name, value in projected.items():
         if name == "source_evidence_ids":
+            continue
+        if combine_small_groups and value in (None, "", [], {}):
             continue
         # Reserve space for the stable envelope and evidence references.  The
         # exact wrapped size is checked below as a final guard.
@@ -1804,7 +1921,7 @@ def _partition_synthesis_context(
                 limit,
             )
         def wrapped_size(chunk: Any) -> int:
-            return _synthesis_json_bytes({
+            return bytes_for({
                 "name": str(name), "content": chunk,
                 "source_evidence_ids": _collect_evidence_ids(chunk),
             })
@@ -1817,13 +1934,34 @@ def _partition_synthesis_context(
                 # complete union remains available to the final merge.
                 "source_evidence_ids": _collect_evidence_ids(chunk),
             }
-            size = _synthesis_json_bytes(part)
+            size = bytes_for(part)
             if size > limit:
                 raise SynthesisContextLimitError(
                     [{"name": str(name), "bytes": size}], limit
                 )
             parts.append(part)
-    return parts
+    if not combine_small_groups:
+        return parts
+    # Do not buy one call per small top-level key when independent groups
+    # fit the same closed envelope. A repeated name is an ordered split and
+    # cannot be overwritten or reordered to fill the previous group.
+    packed, current = [], []
+
+    def merged(items):
+        return items[0] if len(items) == 1 else {"name": "related-complete-groups",
+            "content": {item["name"]: item["content"] for item in items},
+            "source_evidence_ids": list(dict.fromkeys(identity for item in items
+                                                     for identity in item["source_evidence_ids"]))}
+
+    for part in parts:
+        if current and (any(item["name"] == part["name"] for item in current)
+                        or bytes_for(merged([*current, part])) > limit):
+            packed.append(merged(current))
+            current = []
+        current.append(part)
+    if current:
+        packed.append(merged(current))
+    return packed
 
 
 def _synthesis_json_bytes(value: Any) -> int:
@@ -1840,12 +1978,18 @@ def _recursive_synthesis_chunks(
     if measure(value) <= budget:
         return [value]
     if isinstance(value, dict):
+        if ((value.get("fact_id") and value.get("value") is not None)
+                or str(value.get("evidence_id", "")).startswith("table-structure:")):
+            raise SynthesisContextLimitError(
+                [{"name": "indivisible-qualified-fact-or-native-table", "bytes": measure(value)}], budget)
         chunks: list[dict[str, Any]] = []
         current: dict[str, Any] = {}
         identity_keys = {"evidence_id", "document_id", "content_hash", "company_cik", "source_url",
             "accession_number", "fiscal_year", "fiscal_period", "start_date", "end_date", "period_end",
             "currency", "unit", "scale", "scope", "consolidated_scope", "source_page", "page", "locator",
-            "title", "topic", "kind", "statement", "table_id", "column_headers"}
+            "title", "topic", "kind", "statement", "table_id", "column_headers",
+            "unit_scale", "headers", "footnotes", "unit_evidence_ids", "header_evidence_ids",
+            "footnote_evidence_ids", "classification_evidence_ids"}
         identity = {key: child for key, child in value.items() if key in identity_keys}
         for key, child in value.items():
             inherited_span = value.get("_source_span")
@@ -1943,13 +2087,11 @@ def _source_text_chunks(value: str, budget: int, *, measure) -> list[str]:
                 high = middle - 1
         end = low
         if end < len(value):
-            seams = [match.end() + start for match in re.finditer(r"\n\s*\n|\n|[。！？；.!?;](?:\s|$)|\s+", value[start:end])]
-            preferred = [position for position in seams if position >= start + (end - start) // 2]
-            if preferred:
-                end = preferred[-1]
-            while (end > start and end < len(value) and value[end - 1] in "0123456789.,+-"
-                   and value[end] in "0123456789.,+-"):
-                end -= 1
+            # A cell/label/value cannot be split at a made-up codepoint
+            # boundary. When there is no closed clause/row, request a larger
+            # route instead of supplying a misleading partial quantity.
+            seams = re.finditer(r"\r?\n|[。！？；]|[.!?;](?=[ \t])", value[start:end])
+            end = max((start + match.end() for match in seams), default=start)
         if end <= start:
             raise SynthesisContextLimitError([{"name": "indivisible-source-context-or-quantity",
                 "bytes": measure(value[start:])}], budget)
@@ -1960,12 +2102,14 @@ def _source_text_chunks(value: str, budget: int, *, measure) -> list[str]:
 
 def _collect_evidence_ids(value: Any) -> list[str]:
     found: list[str] = []
+    seen_ids: set[str] = set()
     seen_nodes: set[int] = set()
     pattern = re.compile(r"(?i)(?:fact|evidence|filing|artifact|run):[A-Za-z0-9_.:/-]+")
     def visit(item: Any) -> None:
         if isinstance(item, str):
             for match in pattern.findall(item):
-                if match not in found:
+                if match not in seen_ids:
+                    seen_ids.add(match)
                     found.append(match)
         elif isinstance(item, (dict, list)):
             marker = id(item)
@@ -1978,6 +2122,12 @@ def _collect_evidence_ids(value: Any) -> list[str]:
             for child in item: visit(child)
     visit(value)
     return found
+
+
+def _coverage_source_ids(packet):
+    from .research_execution.reference_aliases import iter_citations
+    return list(dict.fromkeys([*_collect_evidence_ids(packet),
+        *(identity for _, identity in iter_citations(packet) if ":" in identity)]))
 
 
 def _isolate_unknown_evidence_references(
@@ -2075,7 +2225,7 @@ def _synthesis_repair_input(
         "repair_schema": {"type": "object", "required": ["section_patches"], "properties": {"section_patches": {"type": "object", "only": fields}}},
         "repair_instruction": "Return only {section_patches: {...}} for the listed sections. Preserve evidence IDs and do not invent evidence.",
     }
-    return _lossless_synthesis_value(result, _path=("prior_artifacts",))
+    return request_findings(result)
 
 
 def _section_patch_from_output(output: Any, fields: list[str]) -> dict[str, Any]:
@@ -2203,20 +2353,18 @@ class ResearchWorkflow:
         context_json = frozen_context_json if frozen_context_json is not None else context.compact_json()
         provider = self._stage_budget_provider("research-synthesizer")
         capacity = provider_context_capability(provider)
-        from .research_execution.input_budget import input_measurement
+        from .research_execution.input_budget import assess_request_input
         prompts = _agent_prompt_bundle("research-synthesizer", self.pack.prompt("prompts/research-synthesizer.md"),
             self.report_language, context_json, projected)
-        measured = input_measurement(provider, *prompts)
-        physical_overflow = capacity.explicit_max_input_bytes is not None and measured["input_bytes"] > capacity.explicit_max_input_bytes
-        token_overflow = measured["exact"] and capacity.context_is_declared and measured["tokens"] > capacity.available_input_tokens
-        known_window_plan = capacity.context_is_declared and measured["tokens"] > capacity.available_input_tokens
+        measured = assess_request_input(provider, capacity, *prompts,
+            output_reserve=self._stage_output_budget("research-synthesizer"))
         result = {"claims": [], "_output_incomplete": {"state": "pending",
             "code": "MODEL_CONTEXT_SECTION_DECOMPOSITION", "trigger": "closed_section_dependencies",
             "counting_mode": measured["method"]}}
-        if not (physical_overflow or token_overflow or known_window_plan):
+        if measured["decision"] not in {"physical_overflow", "token_overflow"}:
             try:
                 result = self._run_agent_adaptive("research-synthesizer", "prompts/research-synthesizer.md",
-                    context_json, projected, run=run, sectional_synthesis_owner=True)
+                    context_json, projected, run=run, sectional_synthesis_owner=True, compiled_prompts=prompts)
             except ProviderError as exc:
                 if exc.code not in {"MODEL_CONTEXT_CAPACITY", "MODEL_REQUEST_BODY_TOO_LARGE"}:
                     raise
@@ -2283,7 +2431,7 @@ class ResearchWorkflow:
         work_id = recovery_digest({
             "schema": "research-section-delivery-v3",
             "context_sha256": hashlib.sha256(context_json.encode()).hexdigest(),
-            "upstream_sha256": recovery_digest(projected), "candidate_sha256": original_sha,
+            "upstream_sha256": _stage_input_digest(context_json, projected), "candidate_sha256": original_sha,
             "model": self.model_config.public_id, "language": self.report_language,
             "prompt": self.pack.prompt("prompts/research-synthesizer.md"), "targets": missing,
         })
@@ -2684,15 +2832,22 @@ class ResearchWorkflow:
         resume_target: str = "model-stages",
         notify: ProgressCallback | None = None,
         stage_targets: tuple[str, ...] | None = None,
+        retain_upstream_locally: bool = False,
     ) -> tuple[dict[str, StageResult], ResearchPublicationSnapshot]:
+        from .research_execution.research_options import depth_options
+        options = depth_options(run)
+        self.stage_registry = (compact_official_registry(run.research_configuration["official_graph"],
+                                  intensity=(options or {}).get("intensity", "standard"))
+                               if is_compact_official_run(run) else standard_model_registry())
         graph, publication = execute_official_model_graph(
             self, self._production_graph_bindings(), context, run, artifacts,
             publication=publication, resume_target=resume_target, notify=notify, stage_targets=stage_targets,
+            retain_upstream_locally=retain_upstream_locally,
         )
         # Source-only prefetch and zero-provider revalidation must never turn
         # into a new full research request. Normal research can consume hints
         # already returned by its financial readers without a repair API call.
-        if stage_targets is not None or getattr(self, "local_revalidation", False):
+        if stage_targets is not None or resume_target == "independent-review" or getattr(self, "local_revalidation", False):
             return graph, publication
         from .application.model_financial_repair import repair_model_financials, MODEL_FINANCIAL_REPAIR_VERSION
         from .financial_statement_identity import STATEMENT_MAPPING_VERSION
@@ -2801,7 +2956,7 @@ class ResearchWorkflow:
         # request journals, shared budget and cancellation. Never recurse on
         # another suggestion or resend a request with an unknown remote result.
         return execute_official_model_graph(self, self._production_graph_bindings(), context, run,
-            self.storage.get_artifacts(run.run_id), publication=publication,
+            self.storage.read_research_working_set(run.run_id), publication=publication,
             resume_target="model-stages", notify=notify)
 
     def prefetch_source_stages(self, run: ResearchRun, evidence: list[dict[str, Any]]) -> None:
@@ -2812,6 +2967,8 @@ class ResearchWorkflow:
         """
         if self.provider is None or self.pack.pack_id != "official.long-term-fundamentals":
             return
+        if is_compact_official_run(run):
+            return
         context = ResearchContext(run.company, [], [], [], deepcopy(evidence))
         source_inputs = _source_business_inputs({}, context.compact_json(), evidence)
         context.evidence = json.loads(source_inputs["context_json"])["evidence"]
@@ -2820,7 +2977,7 @@ class ResearchWorkflow:
         if not targets:
             return
         publication = self.storage.capture_research_publication(run)
-        self._execute_official_model_graph(context, run, self.storage.get_artifacts(run.run_id),
+        self._execute_official_model_graph(context, run, self.storage.read_research_working_set(run.run_id),
             publication=publication, stage_targets=targets)
 
     def _finish_official_model_graph(
@@ -2831,11 +2988,22 @@ class ResearchWorkflow:
         *,
         publication: ResearchPublicationSnapshot,
         notify: ProgressCallback,
+        review_only: bool = False,
     ) -> ResearchRun:
         """Persist the public dossier/report from one verified graph result."""
-        base_ids = tuple(
-            spec.stage_id for spec in self.stage_registry.stages if not spec.depends_on
-        )
+        from .research_execution.research_options import depth_options
+        options = depth_options(run)
+        intensity = (options or {}).get("intensity", "standard")
+        review = None
+        if options:
+            from .research_execution.assertion_cache import review_status
+            review = review_status(self.storage, run.run_id, enabled=options["independent_review"])
+        from .research_execution.research_options import DELIVERY_GRAPH
+        from .financial_admission import official_core_admission
+        admission_ready, admission_gaps = (official_core_admission(context.facts)
+            if run.research_configuration.get("official_graph") == DELIVERY_GRAPH and intensity != "brief"
+            else (True, ()))
+        base_ids = tuple(spec.stage_id for spec in standard_model_registry().stages if not spec.depends_on)
         stage_results = {
             stage_id: graph[stage_id].validation.trusted_output
             for stage_id in base_ids
@@ -2944,6 +3112,15 @@ class ResearchWorkflow:
             for item in context.evidence
             if isinstance(item, dict) and item.get("evidence_id")
         }
+        if review is not None:
+            review["eligible"] = (
+                synthesis.get("_response_error") is None
+                and any(isinstance(claim, dict)
+                    and str(claim.get("kind") or "").lower() in {"inference", "risk", "fact"}
+                    and any(evidence_records.get(ref, {}).get("kind") in {"filing_text", "filing_excerpt"}
+                            for ref in claim.get("evidence_ids", ()) if isinstance(ref, str))
+                    for claim in synthesis.get("claims", ()))
+            )
         context_budget_exceeded = synthesis.get("_response_error") == "context_budget_exceeded"
         valuation_audit = {"valuation_available": False, "quarantined_count": 0}
         if synthesis.get("_response_error") is None:
@@ -2971,7 +3148,7 @@ class ResearchWorkflow:
             # Read those exact proofs; do not revalidate assembled stage prose
             # or let another bad Claim taint an already committed sibling.
             from .report_content import assemble_trusted_report_payload
-            local = assemble_trusted_report_payload(self.storage.get_artifacts(run.run_id),
+            local = assemble_trusted_report_payload(self.storage.read_research_working_set(run.run_id, proof_only=True),
                 run_id=run.run_id, input_digest=publication.input_digest)
             report_mode = "staged-fallback" if response_error == "insufficient_material" else "synthesis-incomplete"
             # A failed claim cannot replace generated synthesis with a staged
@@ -3017,18 +3194,21 @@ class ResearchWorkflow:
             if response_error == "provider_error":
                 report_payload["provider_error_code"] = synthesis.get("_provider_error_code")
                 report_payload["provider_retryable"] = synthesis.get("_provider_retryable")
-        readiness_artifacts = self.storage.get_artifacts(run.run_id)
+        readiness_artifacts = self.storage.read_research_working_set(run.run_id)
         coverage = ResearchCoverageContract().assess(
             report_payload, verification, evidence_records=evidence_records, metrics=context.metrics,
             valuation=context.valuation, company=context.company.to_dict(),
-            financial_period_coverage=context.financial_period_coverage)
+            financial_period_coverage=context.financial_period_coverage, intensity=intensity,
+            allow_method_restrictions=bool(options and options.get("delivery")))
         readiness = assess_report_readiness(
             report_payload,
             verification,
-            missing_stages=missing_research_stages(readiness_artifacts),
+            missing_stages=() if intensity == "brief" else missing_research_stages(
+                readiness_artifacts, accept_local_proofs=options is not None),
             financial_evidence_count=financial_source_evidence_count(readiness_artifacts),
             allow_complete=report_mode == "synthesized",
             coverage=coverage,
+            intensity=intensity,
         )
         verification["report_readiness"] = readiness.to_dict()
         if not readiness.complete:
@@ -3054,6 +3234,12 @@ class ResearchWorkflow:
             self._report_text("完整长期研究报告", "Complete Long-term Research Report"),
             {
                 "mode": report_mode,
+                **({"research_intensity": intensity} if options else {}),
+                **({"official_graph": run.research_configuration["official_graph"]} if options else {}),
+                **({"independent_review": review} if review is not None else {}),
+                **({"financial_admission": {"state": "partial_inputs" if admission_ready else "needs_sources",
+                                            "missing": list(admission_gaps),
+                                            "next_action": "repair_financial_snapshot"}} if admission_gaps else {}),
                 "research_coverage_contract": RESEARCH_COVERAGE_VERSION,
                 "publication_input_digest": publication.input_digest,
                 "report": report_payload,
@@ -3069,19 +3255,45 @@ class ResearchWorkflow:
             self._publish_report_result(run, publication, report_artifact, complete=False)
             notify(self._progress_text("综合报告生成不完整；已保留阶段研究结果，可稍后重试综合"), 100)
             return run
+        published = report_payload if options else synthesis
         thesis_content = {
-            "thesis": synthesis.get("thesis"),
-            "claims": synthesis.get("claims", []),
-            "invalidation_conditions": synthesis.get("invalidation_conditions", []),
-            "leading_indicators": synthesis.get("leading_indicators", []),
-            "unresolved_questions": synthesis.get("unresolved_questions", []),
+            "thesis": published.get("thesis"),
+            "claims": published.get("claims", []),
+            "invalidation_conditions": published.get("invalidation_conditions", []),
+            "leading_indicators": published.get("leading_indicators", []),
+            "unresolved_questions": published.get("unresolved_questions", []),
             "growth_opportunities": growth.get("opportunities", growth),
             "scenarios": forecast.get("scenarios", forecast),
         }
         self._publish_report_result(run, publication, report_artifact,
-            complete=True, thesis_content=thesis_content)
+            complete=True, thesis_content=None if review_only and not review.get("contradictions") else thesis_content)
         notify(self._progress_text("研究完成"), 100)
         return run
+
+    def review_saved(self, run: ResearchRun, artifacts: list[dict[str, Any]], *, progress=None) -> ResearchRun:
+        """Review the report's frozen sources and candidates without generating research."""
+        from .research_execution.research_options import depth_options
+        if not depth_options(run):
+            raise ValueError("RESEARCH_REVIEW_UNAVAILABLE")
+        report_source = next((artifact.get("content") for artifact in reversed(artifacts)
+                              if artifact.get("artifact_type") == "deterministic-financial-summary"), None)
+        if not isinstance(report_source, dict):
+            raise ValueError("RESEARCH_REVIEW_SOURCE_MISSING")
+        evidence = list(report_source.get("evidence", ()))
+        valuation = next((artifact.get("content") for artifact in reversed(artifacts)
+                         if artifact.get("artifact_type") == "deterministic-valuation"), None)
+        context = ResearchContext(run.company,
+            [{**item, "fact_id": item.get("fact_id") or str(item.get("evidence_id") or "").removeprefix("fact:")}
+             for item in evidence if item.get("kind") == "financial_fact" and not item.get("dimensions")],
+            list(report_source.get("metrics", ())), list(report_source.get("interim_metrics", ())),
+            evidence, valuation, run.market_snapshot,
+            (report_source.get("financial_quality") or {}).get("period_coverage", {}))
+        notify = progress or (lambda _message, _percent: None)
+        publication = self.storage.capture_research_publication(run)
+        graph, publication = self._execute_official_model_graph(context, run, artifacts,
+            publication=publication, resume_target="independent-review", notify=notify)
+        return self._finish_official_model_graph(run, context, graph, publication=publication,
+                                               notify=notify, review_only=True)
 
     def run(
         self,
@@ -3275,7 +3487,7 @@ class ResearchWorkflow:
             if self.pack.pack_id != "official.long-term-fundamentals":
                 return self._run_declarative_ot_workflow(run, context, evidence, notify, publication)
 
-            base_total = sum(not spec.depends_on for spec in self.stage_registry.stages)
+            base_total = 2 if is_compact_official_run(run) else sum(not spec.depends_on for spec in self.stage_registry.stages)
             notify(
                 (
                     f"Running base agents in parallel (0/{base_total})"
@@ -3295,7 +3507,7 @@ class ResearchWorkflow:
             graph_artifacts = (
                 resume_artifacts
                 if resume_artifacts is not None
-                else self.storage.get_artifacts(run.run_id)
+                else self.storage.read_research_working_set(run.run_id)
             )
             graph, publication = self._execute_official_model_graph(
                 context,
@@ -3337,6 +3549,7 @@ class ResearchWorkflow:
         """Invalidate final synthesis and run it through the shared model graph."""
         if self.provider is None:
             raise RuntimeError("model provider is not configured")
+        self._authorize_stage_retry(run, artifacts, "final-synthesis")
         deterministic = _latest_artifact(artifacts, "deterministic-financial-summary")
         if deterministic is None:
             raise RuntimeError("saved research stages are incomplete")
@@ -3358,7 +3571,8 @@ class ResearchWorkflow:
         )
         publication = self._capture_resume_publication(run)
         graph, publication = self._execute_official_model_graph(
-            context, run, artifacts, publication=publication, resume_target="final-synthesis"
+            context, run, artifacts, publication=publication, resume_target="final-synthesis",
+            retain_upstream_locally=True,
         )
         return self._finish_official_model_graph(
             run,
@@ -3377,9 +3591,23 @@ class ResearchWorkflow:
         """Invalidate growth plus DAG descendants; retain independent base stages."""
         if self.provider is None:
             raise RuntimeError("model provider is not configured")
+        self._authorize_stage_retry(run, artifacts, "growth-opportunities")
         deterministic = _latest_artifact(artifacts, "deterministic-financial-summary")
         if deterministic is None:
             raise RuntimeError("saved research stages are incomplete")
+        return self._retry_growth_graph(run, artifacts, facts, deterministic)
+
+    def _authorize_stage_retry(self, run, artifacts, stage):
+        """Compatibility retries use the same host-bound intent as the service."""
+        if not self.manual_authorization_id:
+            from .research_execution.retry_intents import authorize_known_retry
+            from .research_execution.stage_status import read_stage_statuses
+            status = read_stage_statuses(artifacts).get(stage)
+            if status and status.action and status.action.code == "retry_generation":
+                self.manual_authorization_id = authorize_known_retry(self.storage, run.run_id,
+                    (stage,), self.model_config.public_id, status.action.expected_version)
+
+    def _retry_growth_graph(self, run, artifacts, facts, deterministic):
         deterministic_content = deterministic["content"]
         evidence = deterministic_content.get("evidence", [])
         if not isinstance(evidence, list):
@@ -3446,6 +3674,10 @@ class ResearchWorkflow:
                                    cancel_check=self.cancel_check,
                                    manual_authorization_id=self.manual_authorization_id)
         journal.budget_only = self.budget_gap_resume
+        journal.compact_official = is_compact_official_run(run)
+        from .research_execution.research_options import depth_options
+        journal.research_options = depth_options(run)
+        journal.independent_review = (journal.research_options or {}).get("independent_review", True)
         journal.run_envelope = (getattr(run, "research_configuration", None) or {}).get("run_envelope")
         journal.hydrate_input_budget(self.provider)
         return journal
@@ -3490,7 +3722,9 @@ class ResearchWorkflow:
             max_input_bytes=(provider_context_capability(self._stage_budget_provider(agent_id)).max_input_bytes
                              if enforce_local_budget else None),
             output_contract=None if prior_artifacts.get("material_request_delivery") else _agent_output_contract(role, output_schema),
-            claim_repair_contract=self._claim_repair_contract(context_json) if role == "research-synthesizer" and not prior_artifacts.get("material_request_delivery") else None,
+            claim_repair_contract=(self._claim_repair_contract(context_json)
+                if role == "research-synthesizer" and not prior_artifacts.get("material_request_delivery")
+                and not prior_artifacts.get("research_depth_contract") else None),
             max_output_tokens=self._stage_output_budget(agent_id),
             purpose="material_coverage" if prior_artifacts.get("material_request_delivery") else "section_delivery" if output_schema == "research-report-section-v1" else "generation",
             reference_bindings=tuple(sorted(bindings.items())),
@@ -3503,7 +3737,7 @@ class ResearchWorkflow:
             assignment = json.loads(user_prompt).get("reading_assignment", {}).get("reading_packet", {})
             if isinstance(assignment, dict) and assignment.get("version") == "assigned-original-readers-v2":
                 actual = set(bindings.values())
-                assigned = assignment.get("assigned_evidence_ids", ())
+                assigned = [bindings.get(item, item) for item in assignment.get("assigned_evidence_ids", ())]
                 result["_source_reading_coverage"] = {"schema": "physical-reading-coverage-v1",
                     "lane": assignment.get("lane"), "assigned_evidence_ids": assigned,
                     "physically_supplied_evidence_ids": sorted(actual),
@@ -3521,7 +3755,10 @@ class ResearchWorkflow:
         stage_id = stage_id or (scope[0] if scope else agent_id)
         source_reading = stage_id in SOURCE_ANALYSIS_STAGES
         synthesis = "synthes" in agent_id
-        extended = not source_reading and any(key in agent_id for key in ("growth", "skeptic", "forecast", "counter"))
+        compact_root = bool(journal is not None and journal.compact_official
+                            and stage_id in {"financial-analyst", "business-analyst"})
+        extended = compact_root or not source_reading and any(
+            key in agent_id for key in ("growth", "skeptic", "forecast", "counter"))
         # Standard delivery targets, not a licence to omit sections. Existing
         # length-cut/sectional recovery retains completed bodies and shares
         # the same run envelope. Never inflate this with the context hint.
@@ -3537,7 +3774,14 @@ class ResearchWorkflow:
         # not reserve more than that whole window and collapse recovery to a
         # one-byte input allowance. This is planning, not a vendor maximum;
         # the host applies only officially supported model-specific limits.
-        capacity = provider_context_capability(self.provider).max_input_tokens
+        capability = provider_context_capability(self.provider)
+        if not capability.context_is_declared:
+            # The provisional 128K input forecast is not a known supplier
+            # limit and cannot veto observed output-delivery requirements.
+            # Actual transport/explicit route/run limits still apply below
+            # the request journal and in the gateway.
+            return min(desired, 2_147_483_647)
+        capacity = capability.max_input_tokens
         return min(desired, max(1024, capacity // (2 if synthesis else 3 if extended else 4)))
 
     def _stage_planning_output_budget(self, agent_id: str, stage_id: str) -> int:
@@ -3578,6 +3822,7 @@ class ResearchWorkflow:
         capability: ProviderContextCapability,
         role_id: str | None = None, output_schema: str | None = None,
         refinement: int = 0,
+        material_registry: dict | None = None,
     ) -> dict[str, Any]:
         """Read one complete material partition without pretending it is a final stage."""
 
@@ -3594,6 +3839,10 @@ class ResearchWorkflow:
             "supplied partition. Return JSON with claims, observations, risks, unknowns, "
             "and source_evidence_ids. Do not infer from missing partitions."
         )
+        originals = {}
+        if material_registry:
+            from .research_execution.source_compiler import coverage_material_registry
+            originals = coverage_material_registry(packet, material_registry)
         user_prompt = json.dumps(
             {
                 "target_agent": agent_id,
@@ -3602,10 +3851,20 @@ class ResearchWorkflow:
                 "target_instructions": role_prompt,
                 "partition": {"index": index, "total": total, "sha256": packet_digest},
                 "material": packet,
+                **({"material_registry": originals,
+                    "material_reference_contract": "Resolve material_ref to the complete text in material_registry in this request."}
+                    if originals else {}),
             },
             ensure_ascii=False,
+            separators=(",", ":"),
         )
-        input_size = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
+        from .research_execution.input_budget import assess_request_input
+        provider = self._stage_budget_provider("material-coverage")
+        measured = assess_request_input(provider, provider_context_capability(provider), system_prompt, user_prompt)
+        input_size = measured["input_bytes"]
+        if measured["decision"] in {"physical_overflow", "token_overflow"}:
+            raise SynthesisContextLimitError([{"name": f"{agent_id}:partition:{index}", "bytes": measured["checked_bytes"]}],
+                measured["request_body_limit_bytes"] or capability.max_input_bytes, counting_mode=measured["method"])
         if input_size > capability.max_input_bytes:
             raise SynthesisContextLimitError(
                 [{"name": f"{agent_id}:partition:{index}", "bytes": input_size}],
@@ -3626,7 +3885,7 @@ class ResearchWorkflow:
         output_incomplete = (isinstance(content.get("_output_incomplete"), dict)
             or isinstance(meta, dict) and str(meta.get("finish_reason") or "").casefold()
                in {"length", "max_tokens", "max_output_tokens"})
-        if output_incomplete and refinement < 8:
+        if output_incomplete and refinement < 8 and content.get("_response_error") not in {"empty_content", "invalid_json"}:
             refine_material = True
         children_complete = True
         if refine_material:
@@ -3643,7 +3902,7 @@ class ResearchWorkflow:
                 "material": {}}).encode()) + 256
             try:
                 pieces = _partition_synthesis_context({"material": packet}, refined,
-                                                      input_overhead_bytes=overhead)
+                    input_overhead_bytes=overhead, material_registry=material_registry)
             except SynthesisContextLimitError:
                 if not output_incomplete:
                     raise
@@ -3653,14 +3912,15 @@ class ResearchWorkflow:
             else:
                 children = [self._coverage_capsule(agent_id=agent_id, role_prompt=role_prompt,
                     packet=part, index=part_index, total=len(pieces), capability=refined,
-                    role_id=role_id, output_schema=output_schema, refinement=refinement + 1)
+                    role_id=role_id, output_schema=output_schema, refinement=refinement + 1,
+                    material_registry=material_registry)
                     for part_index, part in enumerate(pieces, 1)]
                 children_complete = all(child.get("complete", True) for child in children)
                 content = {"partition_findings": [child["content"] for child in children],
-                           "source_evidence_ids": _collect_evidence_ids(packet)}
+                           "source_evidence_ids": _coverage_source_ids(packet)}
                 output_incomplete = not children_complete
         complete = children_complete and not output_incomplete
-        source_evidence_ids = _collect_evidence_ids(packet)
+        source_evidence_ids = _coverage_source_ids(packet)
         content, unsupported_ids = _isolate_unknown_evidence_references(
             content, set(source_evidence_ids)
         )
@@ -3670,6 +3930,7 @@ class ResearchWorkflow:
             "partition_id": f"{index}/{total}",
             "sha256": packet_digest,
             "source_evidence_ids": source_evidence_ids,
+            "compiled_request_bytes": measured["checked_bytes"],
             "isolated_evidence_ids": sorted(unsupported_ids),
             "complete": complete,
             "content": content,
@@ -3794,7 +4055,7 @@ class ResearchWorkflow:
             rounds += 1
 
     def _complete_material_questions(self, agent_id, prompt_path, context_json, prior_artifacts, candidate,
-            *, run=None, role_id=None, output_schema=None):
+            *, run=None, role_id=None, output_schema=None, compact_source=None):
         """Continue only source-bound questions with genuinely new originals.
 
         This uses the same adaptive runner, journal, and validation boundary.
@@ -3806,7 +4067,7 @@ class ResearchWorkflow:
         from .research_execution.reference_aliases import reference_aliases, supplied_bindings
         from .research_materials import TOPIC_PARTITION
         from .research_execution.source_compiler import read_source_context
-        context = read_source_context(context_json)
+        context = read_source_context(compact_source[0] if compact_source else context_json)
         records = {row["evidence_id"]: row for row in context.get("evidence", ()) if row.get("evidence_id")}
         aliases = reference_aliases(context_json)
         _, original_prompt = _agent_prompt_bundle(agent_id, self.pack.prompt(prompt_path), self.report_language,
@@ -3818,11 +4079,16 @@ class ResearchWorkflow:
         while isinstance(result.get("material_requests"), list) and result["material_requests"]:
             self._check_cancelled()
             requests = [row for row in result["material_requests"] if isinstance(row, dict)]
-            required, fields = set(), set()
+            required, named, fields = set(), set(), set()
             for row in requests:
+                depth = compact_source[2] if compact_source and len(compact_source) > 2 else None
+                if depth and depth["intensity"] == "deep" and not all(
+                    isinstance(row.get(key), str) and row[key].strip()
+                    for key in ("question", "expected_new_evidence", "stop_condition")):
+                    continue
                 for identity in row.get("evidence_ids", ()) if isinstance(row.get("evidence_ids"), list) else ():
                     if isinstance(identity, str):
-                        required.add(aliases.get(identity, identity))
+                        named.add(aliases.get(identity, identity))
                 topic = row.get("topic") if isinstance(row.get("topic"), str) else None
                 topic = TOPIC_PARTITION.get(topic, topic)
                 if topic in routed["evidence_partitions"]:
@@ -3830,18 +4096,42 @@ class ResearchWorkflow:
                 fields.update(field for field in (row["fields"] if isinstance(row.get("fields"), list) else ())
                               if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,79}", field)
                               and field not in {"raw_response", "prompt", "trusted_channels", "material_requests"})
+            required.update(named)
             new_sources = (required & set(records)) - included
             if not new_sources or not fields:
                 audit.append({"state": "no_new_material" if not new_sources else "target_fields_required",
                     "unavailable_evidence_ids": sorted(required - set(records))})
                 # Keep the model's concrete unresolved questions visible.
                 break
+            if compact_source:
+                # A compact continuation is one source-bound patch. Keep a
+                # topic-only request small when several originals can answer.
+                if depth and depth.get("delivery"):
+                    from .research_execution.compact_official import question_source_priority
+                    ranked = sorted(new_sources, key=lambda source_id: (
+                        source_id in named, question_source_priority(records[source_id], requests)), reverse=True)
+                    new_sources = set(ranked[:max(3, len(new_sources & named))])
+                else:
+                    new_sources = set(sorted(new_sources)[:3])
             delivery = {"fields": sorted(fields), "evidence_ids": sorted(new_sources),
                 "questions": [row.get("question") for row in requests if isinstance(row.get("question"), str)]}
+            if compact_source and len(compact_source) > 2 and compact_source[2]:
+                delivery["investigation"] = [{key: row[key] for key in
+                    ("question", "expected_new_evidence", "stop_condition")
+                    if isinstance(row.get(key), str) and row[key].strip()} for row in requests]
             patch_prior = {"material_request_delivery": delivery,
                 "completed_findings": dependency_findings({key: value for key, value in result.items() if key != "material_requests"})}
-            part = self._run_agent_adaptive(agent_id, prompt_path, context_json, patch_prior, run=run,
-                role_id=role_id, output_schema=output_schema, allow_material_questions=False)
+            if compact_source:
+                from .research_execution.compact_official import focus_context
+                from .research_execution.reference_aliases import iter_citations
+                patch_context = focus_context(compact_source[0], compact_source[1],
+                    new_sources | {identity for _, identity in iter_citations(patch_prior)},
+                    options=compact_source[2] if len(compact_source) > 2 else None)
+                part = self._run_agent(agent_id, prompt_path, patch_context, patch_prior,
+                                       role_id=role_id, output_schema=output_schema)
+            else:
+                part = self._run_agent_adaptive(agent_id, prompt_path, context_json, patch_prior, run=run,
+                    role_id=role_id, output_schema=output_schema, allow_material_questions=False)
             included.update(new_sources)
             from .research_execution.model_output import response_refused
             if part.get("_response_error") or response_refused(part):
@@ -3852,12 +4142,26 @@ class ResearchWorkflow:
                 audit.append({"state": "candidate_incomplete", "new_evidence_ids": sorted(new_sources), "fields": sorted(fields)})
                 break
             for field, value in patches.items():
-                result[field] = value
+                duty_outputs = result.get("assigned_role_outputs") if compact_source else None
+                owners = []
+                if isinstance(duty_outputs, dict):
+                    from .research_execution.compact_official import OWNED_SECTIONS
+                    owners = [owner for duty, owner in duty_outputs.items() if isinstance(owner, dict)
+                              and field in OWNED_SECTIONS.get(duty, ())]
+                if len(owners) == 1:
+                    owners[0][field] = value
+                    if isinstance(part.get("claims"), list):
+                        owners[0]["claims"] = _collect_stage_claims(owners[0], {"claims": part["claims"]})
+                elif not duty_outputs:
+                    result[field] = value
             if isinstance(part.get("claims"), list):
                 result["claims"] = _collect_stage_claims(result, {"claims": part["claims"]})
             result["material_requests"] = deepcopy(part.get("material_requests", []))
             audit.append({"state": "candidate_patch_received_pending_validation", "new_evidence_ids": sorted(new_sources),
-                "fields": sorted(patches)})
+                "fields": sorted(patches), **({"investigation": delivery["investigation"]}
+                    if "investigation" in delivery else {})})
+            if compact_source:
+                break
         result["_material_request_coverage"] = audit
         return result
 
@@ -3872,6 +4176,7 @@ class ResearchWorkflow:
         role_id: str | None = None, output_schema: str | None = None,
         sectional_synthesis_owner: bool = False,
         allow_material_questions: bool = True,
+        compiled_prompts: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Use one complete call when possible, otherwise cover every bounded partition."""
 
@@ -3892,20 +4197,28 @@ class ResearchWorkflow:
         if self.provider is None:
             raise RuntimeError("model provider is not configured")
         role_prompt = self.pack.prompt(prompt_path)
-        capability = provider_context_capability(self._stage_budget_provider(agent_id))
+        provider = self._stage_budget_provider(agent_id)
+        capability = provider_context_capability(provider)
         capability_declared = _provider_declares_context_capability(self.provider)
-        from .research_execution.input_budget import input_measurement
-        prompts = _agent_prompt_bundle(
+        from .research_execution.input_budget import assess_request_input, role_reflow_limit
+        prompts = compiled_prompts or _agent_prompt_bundle(
             agent_id, role_prompt, self.report_language, context_json, prior_artifacts,
             role_id=role_id, output_schema=output_schema)
-        measured = input_measurement(self.provider, *prompts)
-        input_size = measured["input_bytes"]
-        fits = input_size <= capability.max_input_bytes
-        if measured["exact"] and capability.context_is_declared:
-            fits = measured["tokens"] <= capability.available_input_tokens
-            if capability.explicit_max_input_bytes is not None:
-                fits = fits and input_size <= capability.explicit_max_input_bytes
-        if fits or not capability_declared:
+        measured = assess_request_input(provider, capability, *prompts,
+            output_reserve=self._stage_output_budget(agent_id))
+        input_size = measured["checked_bytes"]
+        fits = measured["decision"] not in {"physical_overflow", "token_overflow"}
+        replan_trigger = measured["decision"]
+        group_limit = role_reflow_limit(role, measured, capability)
+        if fits and group_limit is not None:
+            fits = False
+            replan_trigger = "financial_reading_estimated_pressure"
+            capability = replace(capability, explicit_max_input_bytes=group_limit)
+        if replan_trigger == "physical_overflow":
+            capability = ProviderContextCapability(capability.max_input_tokens,
+                capability.reserved_output_tokens, capability.reserved_repair_tokens,
+                capability.explicit_max_input_bytes)
+        if fits:
             try:
                 result = self._run_agent(
                     agent_id,
@@ -3923,12 +4236,13 @@ class ResearchWorkflow:
                     # A full synthesis uses the existing named-section seam,
                     # not another complete-library reading/summarization pass.
                     raise
+                replan_trigger = "provider_context_rejection" if exc.code == "MODEL_CONTEXT_CAPACITY" else "body_rejection"
                 # A confirmed rejection has no remote candidate to await. Use
                 # a smaller, complete material partition through this same
                 # journal; never resubmit the identical rejected request.
                 capability = ProviderContextCapability(capability.max_input_tokens,
                     capability.reserved_output_tokens, capability.reserved_repair_tokens,
-                    max(1_024, min(capability.max_input_bytes, input_size // 2)))
+                    max(1, min(capability.explicit_max_input_bytes or input_size, input_size // 2)))
             else:
                 result["_stage_material_manifest"] = direct_manifest.to_dict()
                 if allow_material_questions and result.get("material_requests"):
@@ -3941,15 +4255,43 @@ class ResearchWorkflow:
                 [{"name": "section_group", "bytes": input_size}], capability.max_input_bytes,
                 counting_mode=measured["method"])
 
-        from .research_execution.source_compiler import read_source_context
-        routed = route_materials(read_source_context(context_json), role)
-        gate = routed["material_adequacy"]
-        if gate["status"] == "insufficient":
+        from .research_execution.source_compiler import compiled_source_package, read_source_context
+        from .research_execution.reference_aliases import _expand_request_paths
+        findings = request_findings(prior_artifacts)
+        # Recover from the SAME role-scoped inputs as the rejected wire.
+        # Falling back to route_materials used to multiply the entire ledger
+        # across evidence, fact and source-block copies before any splitting.
+        materials, registry, _, core, supplements, assignment = compiled_source_package(
+            context_json, role, _collect_evidence_ids(findings), reading_lane=prior_artifacts.get("source_research_lane"))
+        source_request = _expand_request_paths({"research_context": materials, "common_core": core,
+            "reading_assignment": assignment, "late_evidence": supplements})
+        routed = source_request["research_context"]
+        def original_bodies(value):
+            if isinstance(value, dict):
+                if set(value) == {"material_ref"} and value["material_ref"] in registry:
+                    return registry[value["material_ref"]]["text"]
+                return {key: original_bodies(child) for key, child in value.items()}
+            if isinstance(value, list):
+                return [original_bodies(child) for child in value]
+            return value
+        financial_reading = role in {"financial-analyst", "accounting-risk-analyst"}
+        if not financial_reading:
+            routed = original_bodies(routed)
+        gate = assignment.get("material_adequacy") or {}
+        if gate.get("status") == "insufficient":
             return insufficient_material_result(gate, self.report_language)
         source = {
             "research_context": routed,
-            "prior_artifacts": prior_artifacts,
+            "late_evidence": original_bodies(source_request["late_evidence"]),
+            "prior_artifacts": findings,
         }
+        duplicates = 0
+        if financial_reading:
+            from .research_execution.reading_view import financial_reading_questions
+            partitions = routed.pop("evidence_partitions", {})
+            questions, duplicates = financial_reading_questions(partitions, source.pop("late_evidence"))
+            routed.pop("evidence", None)  # An index of the records in the grouped questions.
+            source.update(questions)
         # Reserve the complete fixed instructions and JSON envelope before
         # partitioning. Each emitted packet is checked again with the exact
         # serialized prompt in ``_coverage_capsule``.
@@ -3979,7 +4321,8 @@ class ResearchWorkflow:
         # Store only this non-secret digest, never a second copy of prompts.
         coverage_request_sha256 = recovery_digest({
             "schema": "openthesis.coverage-request-identity.v1",
-            "coverage_policy": "complete-source-spans-output-v2",
+            "coverage_policy": ("financial-reading-questions-v346" if financial_reading
+                                else "role-scope-closed-source-spans-v344"),
             "output_budget_tokens": self._stage_output_budget("material-coverage"),
             "input_sha256": direct_manifest.input_sha256,
             "model_id": self.model_config.public_id,
@@ -3996,6 +4339,8 @@ class ResearchWorkflow:
             source,
             capability,
             input_overhead_bytes=fixed_overhead,
+            combine_small_groups=True,
+            material_registry=registry if financial_reading else None,
         )
         cached_capsules: dict[str, dict[str, Any]] = {}
         cached_coverage_set: dict[str, Any] | None = None
@@ -4049,6 +4394,7 @@ class ResearchWorkflow:
                     total=len(packets),
                     capability=capability,
                     role_id=role_id, output_schema=output_schema,
+                    material_registry=registry if financial_reading else None,
                 )
                 if run is not None:
                     self._save(
@@ -4088,11 +4434,25 @@ class ResearchWorkflow:
             if key != "evidence"
         }
         lean_context["evidence"] = registry
+        if financial_reading:
+            # The original repair observations were already covered by the
+            # group pass. Keep exact observations cited by its findings.
+            lean_context["repair_observations"] = [
+                item for item in context.get("repair_observations", ())
+                if cited_sources.intersection(_coverage_source_ids(item))
+            ]
         coverage_complete = all(item.get("complete", True) for item in capsules)
         coverage = {
             "schema": "openthesis.stage-coverage.v1",
             "complete": coverage_complete,
             "partition_count": len(packets),
+            "planning": {"trigger": replan_trigger, "direct_checked_bytes": input_size,
+                "duplicate_source_records_removed": duplicates,
+                "group_max_compiled_request_bytes": max((item.get("compiled_request_bytes", 0) for item in capsules), default=0),
+                "group_total_compiled_request_bytes": sum(item.get("compiled_request_bytes", 0) for item in capsules),
+                "direct_counting_mode": measured["method"],
+                "planned_minimum_requests": len(packets) + 1,
+                "planned_group_bytes_with_envelopes": sum(fixed_overhead + _synthesis_json_bytes(packet) for packet in packets)},
             "partitions": [
                 {
                     "partition_id": item["partition_id"],

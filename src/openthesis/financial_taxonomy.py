@@ -9,7 +9,7 @@ from .text_normalization import canonical_search_text
 
 # Kept independent from the PDF parser contract so the cache layer can remap
 # only documents/windows whose saved rows were affected by a concept change.
-FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v2"
+FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v3-profit-allocation-and-gaps"
 
 
 FINANCIAL_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
@@ -18,6 +18,9 @@ FINANCIAL_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
     "operating_cash_flow": (
         "经营活动产生的现金流量净额", "经营活动所得现金净额",
         "经营活动产生的现金流",
+        "经营活动产生/(使用)的现金流量净额", "经营活动产生/（使用）的现金流量净额",
+        "经营活动(使用)/产生的现金流量净额", "经营活动（使用）/产生的现金流量净额",
+        "經營活動產生/(使用)的現金流量淨額", "經營活動(使用)/產生的現金流量淨額",
         "net cash generated from operating activities", "net cash flows from operating activities",
         "net cash generated from/used in operating activities",
         "net cash generated from/(used in) operating activities",
@@ -205,11 +208,14 @@ def _ownership_row_literal_proof(label: object, raw_row: object) -> bool:
     return label_norm in non_controlling or label_norm in owners
 
 
-def _is_attribution_heading(value: object) -> bool:
+def is_profit_attribution_heading(value: object) -> bool:
     """Keep cross-row attribution separate from prose in a full source row."""
-    return normalize_financial_label(financial_label_body(value)) in {
+    normalized = normalize_financial_label(financial_label_body(value))
+    return normalized in {
         "attributableto", "归属于", "歸屬於", "应占", "應佔",
-    }
+    } or bool(re.fullmatch(
+        r"(?:profit|loss|lossprofit|profitloss|netprofit|netloss)forthe(?:year|period)attributableto",
+        normalized))
 
 
 def is_profit_sign_convention(label: object) -> bool:
@@ -249,7 +255,7 @@ def profit_row_concept(label: object, attribution: object = "") -> str | None:
     )
     attributed = (
         any(token in normalized for token in ("归属于", "歸屬於", "应占", "應佔", "attributableto"))
-        or _is_attribution_heading(attribution)
+        or is_profit_attribution_heading(attribution)
     )
     if attributed and any(token in normalized for token in ("ordinaryshareholder", "普通股股东")):
         return "ordinary_shareholder_net_income"
@@ -364,6 +370,11 @@ def cost_row_alias_conflicts(label: object, concept: str) -> bool:
 _COST_ROW_NUMBER = re.compile(
     r"(?:\(\s*[+-]?\d[\d,]*(?:\.\d+)?\s*\)|[+-]?\d[\d,]*(?:\.\d+)?)"
 )
+_COST_NOTE = re.compile(
+    r"(?:附注[:：]?)?[一二三四五六七八九十]+(?:[、.．]\s*\d{1,3}|[（(]\s*\d{1,3}\s*[）)])"
+    r"(?:[（(]\s*[a-z]\s*[）)])?",
+    re.I,
+)
 
 
 def cost_row_concept(label: object) -> str | None:
@@ -374,10 +385,10 @@ def cost_row_concept(label: object) -> str | None:
     infer semantics from relative amounts or arbitrary substring matches.
     """
 
-    source = financial_label_body(label)
+    source = _COST_NOTE.sub(" ", financial_label_body(label))
     source = _COST_ROW_NUMBER.sub(" ", source)
     normalized = normalize_financial_label(source)
-    for prefix in ("其中", "including", "ofwhich"):
+    for prefix in ("其中", "减", "減", "including", "ofwhich", "less"):
         if normalized.startswith(prefix):
             normalized = normalized[len(prefix):]
             break

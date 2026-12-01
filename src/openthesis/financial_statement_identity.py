@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from .financial_taxonomy import normalize_financial_label
 
 
-STATEMENT_MAPPING_VERSION = "statement-scope-dates-v5-cache-context"
+STATEMENT_MAPPING_VERSION = "statement-scope-dates-v8-cumulative-and-restatement"
 
 
 def statement_mapping_affected(facts=(), evidence=()) -> bool:
@@ -26,6 +26,9 @@ def statement_mapping_affected(facts=(), evidence=()) -> bool:
         label = normalize_financial_label(get(fact, "reported_concept"))
         if "本行股东" in label or "少数股东的净利润" in label:
             return True
+        if (get(fact, "concept") in {"reported_roe", "reported_roe_excluding_nonrecurring"}
+                and (float(get(fact, "value", 0) or 0) < 0 or not str(get(fact, "source_column") or "").strip())):
+            return True
         if (get(fact, "statement") == "balance_sheet"
                 and re.fullmatch(r"\s*(?:19|20)\d{2}\s*年\s*", str(get(fact, "source_column") or ""))):
             return True
@@ -37,9 +40,13 @@ def statement_mapping_affected(facts=(), evidence=()) -> bool:
             for row in table.get("rows", ()):
                 text = " ".join(str(cell.get("text", "")) for cell in row.get("cells", ()))
                 compact = normalize_financial_label(text)
+                if table.get("statement") in {"income_statement", "cash_flow", "comprehensive_income"} and re.search(
+                    r"20\d{2}\s*年\s*(?:(?:前|第)[一二三四]季度|\d{1,2}\s*[-－—–至到]\s*\d{1,2}\s*月)", text,
+                ):
+                    return True
                 if re.search(r"[０-９][０-９，．]*[，．][０-９]|（\s*[０-９]", text):
                     return True
-                if re.search(r"未经审计|未經審計|未经审核|未經審核|财务比率|財務比率", compact):
+                if re.search(r"未经审计|未經審計|未经审核|未經審核|财务比率|財務比率|合并及公司|合併及公司|加权平均净资产收益率|加權平均淨資產收益率", compact):
                     return True
                 if "本行股东" in compact or "少数股东的净利润" in compact:
                     return True
@@ -67,17 +74,25 @@ STATEMENT_TITLE_MARKERS = {
         "合併權益變動表", "權益變動表", "consolidated statement of changes in equity", "statement of changes in equity",
     ),
     "balance_sheet": (
+        "合并及公司资产负债表", "合併及公司資產負債表", "合并及母公司资产负债表", "合併及母公司資產負債表",
         "合并资产负债表", "合併資產負債表", "资产负债表", "資產負債表",
         "consolidated balance sheet", "consolidated balance sheets", "balance sheet", "balance sheets",
         "consolidated statement of financial position", "statement of financial position",
     ),
     "income_statement": (
+        "合并年初到报告期末利润表", "合并年初至报告期末利润表",
+        "合併年初到報告期末利潤表", "合併年初至報告期末利潤表",
+        "合并及公司利润表", "合併及公司利潤表", "合并及母公司利润表", "合併及母公司利潤表",
+        "合并及公司损益表", "合併及公司損益表",
         "合并利润表", "合併利潤表", "合併損益表", "綜合損益表", "損益表", "利润表", "利潤表",
         "consolidated income statement", "consolidated income statements", "income statement", "income statements",
         "statement of profit or loss", "statement of operations", "statements of operations",
         "statement of income", "statements of income",
     ),
     "cash_flow": (
+        "合并年初到报告期末现金流量表", "合并年初至报告期末现金流量表",
+        "合併年初到報告期末現金流量表", "合併年初至報告期末現金流量表",
+        "合并及公司现金流量表", "合併及公司現金流量表", "合并及母公司现金流量表", "合併及母公司現金流量表",
         "合并现金流量表", "合併現金流量表", "现金流量表", "現金流量表",
         "consolidated cash flow statement", "cash flow statement", "statement of cash flow",
         "consolidated statement of cash flows", "consolidated statements of cash flows", "statement of cash flows",
@@ -196,7 +211,8 @@ def find_statement_headings(
                 # Strip only an anchored sequence; arbitrary words before a
                 # statement title remain ineligible (including TOC entries).
                 prefix = re.sub(
-                    r"^(?:(?:未经审计|未經審計|未经审核|未經審核|简明|簡明|中期|期中|"
+                    r"^(?:(?:(?:截至\s*)?20\d{2}\s*年\s*(?:度|半年度|中期|第?[一二三四1234]季度|\d{1,2}\s*月\s*\d{1,2}\s*日(?:止年度|止\d+个月期间)?)?|"
+                    r"未经审计|未經審計|未经审核|未經審核|简明|簡明|中期|期中|"
                     r"unaudited\b|condensed\b|interim\b)[\s()（）]*)+", "", prefix,
                 ).strip()
                 if prefix and not re.fullmatch(

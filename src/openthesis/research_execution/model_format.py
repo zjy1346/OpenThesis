@@ -28,6 +28,7 @@ from .model_output import (
 )
 from .responses import (ModelResponse, RESPONSE_SCHEMA, MAX_RESPONSE_BYTES,
                         redact_response_text, response_record, restore_response)
+from .received_candidates import SCHEMA as RECEIVED_SCHEMA, capture_to, capture_value, process_received
 
 
 def proven_format_rejection(error: Any) -> bool:
@@ -84,7 +85,7 @@ class ModelFormatRecovery:
         """Identify actual repair work, independent of healthy sibling progress.
 
         These keys are host-owned recovery metadata, not model assertions. A
-        changed source, validator, contract, target or configured model is new
+        changed source, contract, target or configured model is new
         work; committing an unrelated target is not permission to charge again.
         """
         common = {"schema": "model-repair-target-v1", "input": request.input_digest,
@@ -97,7 +98,7 @@ class ModelFormatRecovery:
             from ..research_claim_repair import read_pointer
             contract = request.claim_repair_contract
             return {target.path: digest({**common, "version": claim_plan.version,
-                "validator": claim_plan.validator_version, "target": asdict(target),
+                "target": asdict(target),
                 "value": read_pointer(proof, target.path),
                 "material": contract.repair_material((target,)) if contract.repair_material else {}})
                 for target in claim_plan.targets}
@@ -298,22 +299,43 @@ class ModelFormatRecovery:
             def record_dispatch():
                 context.consume(Usage(calls=1))
                 context.record_external_intent()
+            captured = None
+            def receive(record):
+                nonlocal captured
+                if captured is not None:
+                    return
+                call_receipt = {**record["receipt"], "model_call": transport_contexts[-1]}
+                value = {**identity, "result": record}
+                if candidate_repair:
+                    value["original_result"] = deepcopy(proof)
+                try:
+                    context.coordinator.repository.observe_candidate(plan, action, context.token,
+                        journal.clock(), candidate=value, artifact_ids=(), receipt=call_receipt)
+                except Exception as error:
+                    raise ProviderError("Returned repair body could not be saved",
+                        code="MODEL_RESPONSE_BODY_NOT_SAVED", response_received=True) from error
+                context.response_received = True
+                captured = value
             try:
                 # A coordinator lease may span more than one proven 429 wire.
                 # Wire attempts must still have distinct event identities.
                 attempt_id = context.token + ":" + str(saved["attempt"])
                 with journal.transport_binding(request_id + ":repair:" + context.action_id, scope, attempt_id,
-                                               before_dispatch=record_dispatch):
+                                               before_dispatch=record_dispatch), capture_to(receive):
                     transport_contexts.append(dict(journal.transport_context()))
                     context.coordinator.repository.model_call_observed(plan, context.action_id, context.token,
                         journal.clock(), {"response_received": False, "model_call": transport_contexts[-1]})
                     result = (invoke(target_fields=fields) if blocked_targets and field_repair else
                               invoke(target_plan=claim_plan) if blocked_targets and claim_repair else invoke())
-            except TimeoutError as error:
-                # Intent exists and the wire outcome is not observed. Never
-                # turn a timeout into proof that the provider did no work.
-                raise RecoveryError("MODEL_TIMEOUT", needs_action="query_provider_before_resubmission") from error
-            except ProviderError as error:
+            except Exception as error:
+                if captured is not None:
+                    # Parsing may fail after the gateway announced its body.
+                    # Revalidation will read this same safe body, not buy it again.
+                    return CandidateResult(captured)
+                if not isinstance(error, (TimeoutError, ProviderError)):
+                    raise
+                if isinstance(error, TimeoutError):
+                    raise RecoveryError("MODEL_TIMEOUT", needs_action="query_provider_before_resubmission") from error
                 if error.partial_content:
                     safe, _issues = redact_response_text(error.partial_content)
                     if len(safe.encode("utf-8")) <= MAX_RESPONSE_BYTES:
@@ -340,38 +362,25 @@ class ModelFormatRecovery:
                     retry_after=rejection_retry_after(error) if known_rate else 0,
                     needs_action="wait_for_provider_cooldown_or_select_alternative" if known_rate
                         else "select_compatible_model_or_review_saved_request") from error
-            # The coordinator persists the exact returned candidate before
-            # this independent protocol verifier or any research validator.
-            # The repair lane crosses the same safe response Adapter as the
-            # initial wire. A sibling credential cannot erase received content.
-            call_receipt = deepcopy(result.receipt) if isinstance(result, ModelResponse) else {
-                "schema": RESPONSE_SCHEMA, "response_received": True}
-            call_receipt["model_call"] = transport_contexts[-1]
-            context.record_external_response(call_receipt)
+            if captured is None:
+                receive(capture_value(result))
             if isinstance(result, ModelResponse):
                 journal.store.model_activity.update(transport_contexts[-1],
                     {"state": "verifying", "usage": result.receipt.get("metadata", {})})
-            try:
-                record, _receipt = response_record(result)
-            except (TypeError, ValueError, RecursionError) as error:
-                raise RecoveryError("MODEL_RESPONSE_LOCAL_PROCESSING_FAILED",
-                    needs_action="revalidate_saved_content_without_resubmission") from error
-            result = restore_response(record)
-            if isinstance(result, ModelResponse):
-                # Keep the typed nullable receipt adjacent while the recovery
-                # journal detaches this dict subclass into plain JSON. The
-                # serializer strips this control mirror from answer content.
-                result["_response_receipt"] = deepcopy(result.receipt)
-            value = {**identity, "result": result}
-            if candidate_repair:
-                value["original_result"] = deepcopy(proof)
-            return CandidateResult(value)
+            return CandidateResult(captured)
+
+        def read_result(value):
+            result = value.get("result")
+            if isinstance(result, dict) and result.get("schema") == RECEIVED_SCHEMA:
+                record, _receipt = process_received(result, getattr(request, "reference_bindings", ()), request.input_digest)
+                result = restore_response(record)
+            return request.decode_candidate(result)
 
         def verify(candidate, _plan):
             if journal.is_cancelled():
                 raise RecoveryConflict("RECOVERY_CANCELLED")
             value = candidate.payload
-            result = request.decode_candidate(candidate.payload.get("result"))
+            result = read_result(value)
             expected_keys = {*identity, "result", *(["original_result"] if candidate_repair else [])}
             valid = (digest({key: value.get(key) for key in identity}) == digest(identity)
                      and set(value) == expected_keys and isinstance(result, dict)
@@ -420,7 +429,7 @@ class ModelFormatRecovery:
                     or not (verified.passed or verified.accepted_delta)):
                 raise RecoveryConflict("RECOVERY_MODEL_REQUEST_COMMIT_CONTRACT_INVALID")
             if claim_repair or field_repair:
-                delta = target_merge(value["result"])
+                delta = target_merge(read_result(value))
                 result = delta.candidate
                 key = "_claim_repair" if claim_repair else "_field_repair"
                 remaining_targets = tuple(path for path in original_targets
@@ -437,7 +446,7 @@ class ModelFormatRecovery:
                 if isinstance(proof, ModelResponse):
                     result = ModelResponse(result, proof.receipt, proof.diagnostics)
             else:
-                result = request.decode_candidate(value["result"])
+                result = read_result(value)
             record, receipt = response_record(result)
             from .reference_aliases import bind_response_record
             record, receipt = bind_response_record(record, receipt, getattr(request, "reference_bindings", ()), request.input_digest)

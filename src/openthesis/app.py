@@ -3033,6 +3033,11 @@ class OpenThesisApp:
 
             check_cancelled()
             provider = create_provider(config)
+            from .research_execution.registry import OFFICIAL_RESEARCH_PACK
+            from .research_execution.research_options import DELIVERY_GRAPH, research_options
+            reproducibility = ({"research_configuration": {"official_graph": DELIVERY_GRAPH,
+                                "research_options": research_options(None, official=True)}}
+                               if selected_pack.pack_id == OFFICIAL_RESEARCH_PACK else None)
             workflow = ResearchWorkflow(
                 self.storage,
                 selected_pack,
@@ -3047,6 +3052,7 @@ class OpenThesisApp:
                 facts,
                 filing_evidence=filing_evidence,  # type: ignore[arg-type]
                 valuation_inputs=valuation_inputs,
+                reproducibility=reproducibility,
                 progress=lambda message, percent: workflow_progress(
                     message,
                     percent,
@@ -3075,6 +3081,7 @@ class OpenThesisApp:
                 facts,
                 filing_evidence=filing_evidence,  # type: ignore[arg-type]
                 valuation_inputs=valuation_inputs,
+                reproducibility=reproducibility,
                 progress=lambda message, percent: workflow_progress(
                     message,
                     percent,

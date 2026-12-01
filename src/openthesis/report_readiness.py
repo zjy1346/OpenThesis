@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import re
 from typing import Any, Iterable
 
 from .i18n import EN, ZH_HANT, normalize_language
-from .research_coverage import CONTRACT_VERSION, ResearchCoverage, ResearchCoverageContract, has_analysis
+from .research_coverage import CONTRACT_VERSION, READ_COMPATIBLE_VERSIONS, ResearchCoverage, ResearchCoverageContract, has_analysis
 
 
 REQUIRED_REPORT_SECTIONS = (
@@ -28,6 +27,10 @@ REQUIRED_REPORT_SECTIONS = (
     "leading_indicators",
     "unresolved_questions",
 )
+BRIEF_REPORT_SECTIONS = (
+    "executive_summary", "claims", "business_model", "counterarguments",
+    "thesis", "invalidation_conditions", "unresolved_questions",
+)
 REQUIRED_RESEARCH_ARTIFACTS = (
     "deterministic-financial-summary",
     "verified-research-dossier",
@@ -36,70 +39,18 @@ REQUIRED_RESEARCH_ARTIFACTS = (
     "forecast-scenarios",
 )
 
-_NON_CONTENT_KEYS = frozenset({
-    "evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids",
-    "unknown_evidence_ids", "fact_id", "claim_id", "source_id", "accession",
-    "confidence", "probability", "evidence_count", "supporting_evidence_count",
-    "contradicting_evidence_count", "verification", "verified", "kind",
-    "status", "mode", "unit", "currency", "fiscal_year", "fiscal_period",
-    "end_date", "period_end", "page", "pages", "url", "source_url",
-})
-
-_PLACEHOLDER_TEXT = frozenset({
-    "",
-    "暂无",
-    "暂无。",
-    "暂无可显示内容。",
-    "证据不足或尚未提供。",
-    "证據不足或尚未提供。",
-    "当前研究阶段未返回可验证的此章节内容。",
-    "本研究階段未返回可驗證的此章節內容。",
-    "this section was not returned with verifiable content in the current research stage.",
-    "insufficient evidence or not provided.",
-    "no displayable content.",
-    "none.",
-    "not available.",
-})
+_RECOVERY_STAGE_ORDER = (
+    "deterministic-financial-summary", "financial-analyst", "accounting-risk-analyst",
+    "business-analyst", "source-risk-analysis", "source-industry-analysis",
+    "verified-research-dossier", "growth-opportunities", "counter-analysis", "forecast-scenarios",
+)
 
 
-def _normalized_text(value: str) -> str:
-    text = re.sub(r"[`*_>#\[\](){}]", "", value)
-    text = re.sub(r"\s+", " ", text).strip().casefold()
-    return text
+def order_research_blockers(stages):
+    present = {str(stage) for stage in stages if stage}
+    return tuple(stage for stage in _RECOVERY_STAGE_ORDER if stage in present) + tuple(sorted(
+        present.difference(_RECOVERY_STAGE_ORDER)))
 
-
-def _is_content_text(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    normalized = _normalized_text(value)
-    if normalized in _PLACEHOLDER_TEXT:
-        return False
-    if normalized.startswith((
-        "insufficient evidence or not provided",
-        "this section was not returned with verifiable content",
-        "当前研究阶段未返回可验证",
-        "本研究階段未返回可驗證",
-    )):
-        return False
-    return bool(normalized)
-
-
-def _has_semantic_content(value: Any, *, parent_key: str = "") -> bool:
-    if isinstance(value, str):
-        return _is_content_text(value)
-    if isinstance(value, dict):
-        for key, child in value.items():
-            normalized_key = str(key).strip().casefold()
-            if normalized_key.startswith("_") or normalized_key in _NON_CONTENT_KEYS:
-                continue
-            if _has_semantic_content(child, parent_key=normalized_key):
-                return True
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_has_semantic_content(item, parent_key=parent_key) for item in value)
-    # Raw numbers, booleans, and identifiers are not by themselves a research
-    # explanation.  They need a semantic field with human-readable meaning.
-    return False
 
 
 def section_has_substance(section: str, value: Any) -> bool:
@@ -109,18 +60,7 @@ def section_has_substance(section: str, value: Any) -> bool:
     make the section substantive without at least one actual string body.
     """
 
-    if section == "claims":
-        if not isinstance(value, (list, tuple)):
-            return _is_content_text(value)
-        return any(
-            isinstance(item, dict)
-            and any(
-                _is_content_text(item.get(field))
-                for field in ("text", "conclusion", "argument")
-            )
-            for item in value
-        )
-    return has_analysis(value)
+    return has_analysis(value, claim=section == "claims")
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +92,7 @@ def assess_report_readiness(
     allow_complete: bool = True,
     failed: bool = False,
     coverage: ResearchCoverage | None = None,
+    intensity: str = "standard",
 ) -> ReportReadiness:
     """Assess report substance, verification, and prerequisite-stage coverage.
 
@@ -162,14 +103,17 @@ def assess_report_readiness(
 
     value = report if isinstance(report, dict) else {}
     verification_value = verification if isinstance(verification, dict) else {}
+    required = BRIEF_REPORT_SECTIONS if intensity == "brief" else REQUIRED_REPORT_SECTIONS
+    restricted_sections = {item.source_path for item in coverage.obligations
+                           if item.state == "method_restricted"} if coverage else set()
     substantive = tuple(
-        key for key in REQUIRED_REPORT_SECTIONS
+        key for key in required
         if section_has_substance(key, value.get(key))
     )
     missing_sections = tuple(
-        key for key in REQUIRED_REPORT_SECTIONS if key not in substantive
+        key for key in required if key not in substantive and key not in restricted_sections
     )
-    missing_stage_values = tuple(sorted({str(item) for item in missing_stages if str(item)}))
+    missing_stage_values = order_research_blockers(missing_stages)
     issues: list[str] = []
     if missing_sections:
         issues.append("missing_substantive_sections:" + ",".join(missing_sections))
@@ -197,7 +141,8 @@ def assess_report_readiness(
         recovery = ""
     else:
         state = "substantive_partial"
-        recovery = "complete_missing_or_unverified_sections"
+        recovery = ("resume_or_repair_missing_research_stages" if missing_stage_values
+                    else "complete_missing_or_unverified_sections")
     return ReportReadiness(
         state=state,
         complete=state == "complete",
@@ -210,11 +155,15 @@ def assess_report_readiness(
     )
 
 
-def missing_research_stages(artifacts: Iterable[Any]) -> tuple[str, ...]:
-    """Return prerequisite stage artifacts that are absent or empty."""
+def missing_research_stages(artifacts: Iterable[Any], *, accept_local_proofs: bool = False) -> tuple[str, ...]:
+    """Artifact presence is not proof that its prerequisite analyses finished."""
 
     available: set[str] = set()
-    for artifact in artifacts:
+    stage_states = {}
+    known_stages = {"financial-analyst", "accounting-risk-analyst", "business-analyst",
+        "source-risk-analysis", "source-industry-analysis", "growth-opportunities",
+        "counter-analysis", "forecast-scenarios"}
+    for index, artifact in enumerate(artifacts):
         if isinstance(artifact, dict):
             artifact_type = str(artifact.get("artifact_type", ""))
             content = artifact.get("content")
@@ -223,7 +172,24 @@ def missing_research_stages(artifacts: Iterable[Any]) -> tuple[str, ...]:
             content = getattr(artifact, "content", None)
         if artifact_type in REQUIRED_RESEARCH_ARTIFACTS and isinstance(content, dict) and content:
             available.add(artifact_type)
-    return tuple(item for item in REQUIRED_RESEARCH_ARTIFACTS if item not in available)
+        if (artifact_type == "stage-checkpoint" and isinstance(content, dict)
+                and content.get("schema") == "openthesis.stage-checkpoint.v1"):
+            result = content.get("result")
+            if isinstance(result, dict) and result.get("stage_id") in known_stages:
+                validation = result.get("validation")
+                if isinstance(validation, dict):
+                    stage = result["stage_id"]
+                    generation = content.get("generation")
+                    order = (generation if type(generation) is int and generation >= 0 else 0, index)
+                    if stage not in stage_states or order > stage_states[stage][0]:
+                        trusted = validation.get("trusted_output")
+                        stage_states[stage] = (order, (validation.get("passed") is True
+                            and validation.get("state") in {"completed_verified", "reused_verified"})
+                            or (accept_local_proofs and validation.get("state") == "completed_partial"
+                                and isinstance(trusted, dict) and bool(trusted)))
+    missing = [item for item in REQUIRED_RESEARCH_ARTIFACTS if item not in available]
+    missing.extend(stage for stage, (_, finished) in stage_states.items() if not finished)
+    return order_research_blockers(missing)
 
 
 def financial_source_evidence_count(artifacts: Iterable[Any]) -> int:
@@ -325,6 +291,13 @@ def readiness_for_report_artifact(
         content = {}
     artifacts = tuple(artifacts)
     readiness = content.get("readiness")
+    origin = "recorded_revision" if isinstance(readiness, dict) else "reconstructed_legacy"
+    from .research_execution.research_options import DELIVERY_GRAPH
+    recorded_delivery = (content.get("official_graph") == DELIVERY_GRAPH
+        and isinstance(readiness, dict) and isinstance(readiness.get("coverage"), dict)
+        and readiness["coverage"].get("contract_version") in READ_COMPATIBLE_VERSIONS
+        and not any((item.get("artifact_type") if isinstance(item, dict) else getattr(item, "artifact_type", ""))
+                    == "trusted-content-invalidation" for item in artifacts))
     if isinstance(readiness, dict):
         readiness = dict(readiness)
     else:
@@ -341,7 +314,7 @@ def readiness_for_report_artifact(
         readiness = dict(readiness)
         coverage_value = readiness.get("coverage")
         has_recorded_coverage = "coverage" in readiness
-        if "coverage" in readiness or current_contract is not None:
+        if not recorded_delivery and ("coverage" in readiness or current_contract is not None):
             # Current reports are re-evaluated from the immutable local snapshot.
             # Persisted `complete` and model-written obligation flags are not proof.
             sources = {}
@@ -365,21 +338,27 @@ def readiness_for_report_artifact(
                     valuation = payload
             from .report_content import coverage_content_view
             coverage_report, verification = coverage_content_view(artifact, artifacts, trusted_nodes=trusted_nodes)
+            intensity = content.get("research_intensity", "standard")
             coverage = ResearchCoverageContract().assess(
                 coverage_report, verification,
                 evidence_records=sources, metrics=metrics, valuation=valuation, company=company,
                 financial_period_coverage=financial_period_coverage,
+                intensity=intensity,
+                allow_method_restrictions=content.get("official_graph") == DELIVERY_GRAPH,
             )
             mode = str(content.get("mode", ""))
             readiness = assess_report_readiness(
                 coverage_report, verification,
-                missing_stages=() if mode == "ot-workflow" else missing_research_stages(artifacts),
+                missing_stages=() if mode == "ot-workflow" or intensity == "brief" else missing_research_stages(
+                    artifacts, accept_local_proofs="research_intensity" in content),
                 financial_evidence_count=financial_source_evidence_count(artifacts),
-                allow_complete=mode in {"synthesized", "ot-workflow"}, coverage=coverage,
+                allow_complete=mode in {"synthesized", "ot-workflow"}, coverage=coverage, intensity=intensity,
             ).to_dict()
             recorded_version = coverage_value.get("contract_version") if isinstance(coverage_value, dict) else None
-            if (has_recorded_coverage and recorded_version != CONTRACT_VERSION
-                    or current_contract not in (None, CONTRACT_VERSION)):
+            # The v5 read adapter re-assesses saved content and original local
+            # proofs with today's contract above. It never trusts old counters.
+            if (has_recorded_coverage and recorded_version not in READ_COMPATIBLE_VERSIONS
+                    or current_contract is not None and current_contract not in READ_COMPATIBLE_VERSIONS):
                 readiness["complete"] = False
                 if readiness["state"] == "complete":
                     readiness["state"] = "substantive_partial"
@@ -406,10 +385,10 @@ def readiness_for_report_artifact(
             if "research_run_not_completed" not in issues:
                 issues.append("research_run_not_completed")
             readiness["issues"] = issues
-        return readiness
+        return {**readiness, "origin": origin}
     mode = str(content.get("mode", ""))
     report = content.get("report", content)
-    return assess_report_readiness(
+    return {**assess_report_readiness(
         report,
         verification,
         missing_stages=(
@@ -419,4 +398,4 @@ def readiness_for_report_artifact(
         allow_complete=(mode in {"synthesized", "ot-workflow"})
         and (not run_status or str(run_status).casefold() == "completed"),
         failed=failed or str(run_status).casefold() == "failed",
-    ).to_dict()
+    ).to_dict(), "origin": origin}

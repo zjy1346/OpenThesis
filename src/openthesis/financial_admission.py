@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import math
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -24,6 +25,64 @@ from .research_source_context import repair_observations_from_canonical
 
 
 FINANCIAL_ADMISSION_CONTRACT_VERSION = "financial-admission-v1"
+
+_CORE_MONETARY_STATEMENT_CONCEPTS = frozenset({
+    "revenue",
+    "operating_income",
+    "net_income",
+    "parent_net_income",
+    "assets",
+    "liabilities",
+    "equity",
+    "total_equity",
+    "operating_cash_flow",
+})
+
+
+def official_core_admission(facts: Sequence[dict[str, Any]]) -> tuple[bool, tuple[str, ...]]:
+    """Check the admitted envelope shared by official standard and deep runs."""
+    requirements = {
+        "income_statement": {"revenue", "net_income", "parent_net_income"},
+        "balance_sheet": {"assets", "liabilities", "equity", "total_equity"},
+        "cash_flow": {"operating_cash_flow"},
+    }
+    periods: dict[tuple, set[str]] = {}
+    for fact in facts:
+        statement = fact.get("statement")
+        if (fact.get("concept") not in requirements.get(statement, ())
+                or fact.get("dimensions") or (fact.get("consolidated_scope") or fact.get("scope")) == "parent"
+                or not fact.get("end_date") or not fact.get("currency")
+                or type(fact.get("value")) not in (float, int) or not math.isfinite(fact["value"])):
+            continue
+        period = (fact.get("fiscal_year"), fact.get("fiscal_period"), fact["end_date"], fact["currency"])
+        concepts = periods.setdefault(period, set())
+        concepts.add(str(fact["concept"]))
+    required = {"revenue", "earnings", "balance_sheet", "operating_cash_flow"}
+    for concepts in periods.values():
+        if concepts & {"net_income", "parent_net_income"}:
+            concepts.add("earnings")
+        if "assets" in concepts and concepts & {"liabilities", "equity", "total_equity"}:
+            concepts.add("balance_sheet")
+    best = max(periods.values(), key=lambda concepts: (len(concepts & required), sorted(concepts)), default=set())
+    # A topline or a matched earnings/cash-flow pair supports a bounded
+    # financial duty. Missing statements still become explicit report gaps.
+    executable = any("revenue" in concepts or {"earnings", "operating_cash_flow"} <= concepts
+                     for concepts in periods.values())
+    return executable, tuple(sorted(required - best))
+
+
+def _has_admitted_core_monetary_fact(facts: Sequence[FinancialFact]) -> bool:
+    """Require at least one admitted monetary fact from formal core statements.
+
+    Standalone summary ratios (such as ``reported_roe`` without any consolidated
+    income statement, balance sheet, or cash flow statement fact) must never
+    satisfy the quantitative admission gate.
+    """
+    return any(
+        fact.concept in _CORE_MONETARY_STATEMENT_CONCEPTS
+        and str(getattr(fact, "statement", "") or "") != "summary"
+        for fact in facts
+    )
 
 
 class ReadinessLevel(str, Enum):
@@ -83,7 +142,7 @@ class FinancialResearchView:
             self.readiness.can_continue
             and self.capability_map.get("model_financial_analysis")
             and (self.profile.metrics or self.profile.interim_metrics)
-            and self.facts
+            and _has_admitted_core_monetary_fact(self.facts)
         )
 
     @property
@@ -166,7 +225,7 @@ class FinancialAdmission:
             "operating_cash_flow_growth",
         )
         capabilities["financial_snapshot"] = bool(
-            facts and (profile.metrics or profile.interim_metrics)
+            _has_admitted_core_monetary_fact(facts) and (profile.metrics or profile.interim_metrics)
         )
         # Derive capabilities from the admitted values. The compiler's legacy
         # complete-profile flags remain useful to trigger deterministic repair,
@@ -284,7 +343,9 @@ def _research_readiness(
         item for item in diagnostics
         if any(marker in item.casefold() for marker in _HARD_BLOCK_DIAGNOSTICS)
     )
-    has_financial_view = bool(facts and (profile.metrics or profile.interim_metrics))
+    has_financial_view = bool(
+        _has_admitted_core_monetary_fact(facts) and (profile.metrics or profile.interim_metrics)
+    )
     global_hard = tuple(
         item for item in diagnostics
         if any(marker in item.casefold() for marker in _GLOBAL_BLOCK_DIAGNOSTICS)

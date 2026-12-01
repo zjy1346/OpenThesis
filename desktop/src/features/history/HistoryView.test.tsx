@@ -7,6 +7,7 @@ import { HistoryView } from "./HistoryView";
 describe("history deletion", () => {
   it("requires confirmation and deletes only the selected run", async () => {
     const onDelete = vi.fn().mockResolvedValue(undefined);
+    const onSelect = vi.fn().mockResolvedValue(undefined);
     render(
       <HistoryView
         runs={[{
@@ -44,14 +45,21 @@ describe("history deletion", () => {
           partial: "部分完成",
         }}
         onRefresh={vi.fn().mockResolvedValue(undefined)}
-        onSelect={vi.fn().mockResolvedValue(undefined)}
+        onSelect={onSelect}
         onDelete={onDelete}
       />,
     );
 
     expect(screen.getByText("已完成")).toBeVisible();
+    const reportButton = screen.getByRole("button", { name: "查看报告: 中芯国际" });
+    expect(reportButton).toHaveAttribute("type", "button");
+    fireEvent.click(reportButton);
+    await waitFor(() => expect(onSelect).toHaveBeenCalledTimes(1));
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ run_id: "run-delete" }));
+    expect(onDelete).not.toHaveBeenCalled();
     const deleteButton = screen.getByRole("button", { name: "删除研究记录: 中芯国际" });
     fireEvent.click(deleteButton);
+    expect(onSelect).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("dialog")).toHaveTextContent("中芯国际（688981.SH）");
     expect(onDelete).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "取消" })).toHaveFocus();

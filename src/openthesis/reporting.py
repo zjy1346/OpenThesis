@@ -41,6 +41,9 @@ from .report_revisions import resolve_report_artifact
 
 
 SECTION_LABELS_ZH = {
+    "company_scope": "公司与研究口径",
+    "material_requests": "待补证问题",
+    "accounting_risk": "会计风险",
     "management_and_capital_allocation": "管理层与资本配置",
     "existing_growth_engines": "现有增长引擎",
     "industry_changes_and_value_allocation": "行业变化与价值分配",
@@ -101,6 +104,9 @@ def _interim_comparison_lines(row: dict[str, Any], language: str, currency: str)
     return []
 
 SECTION_LABELS_EN = {
+    "company_scope": "Company and Research Scope",
+    "material_requests": "Open Evidence Questions",
+    "accounting_risk": "Accounting Risk",
     "management_and_capital_allocation": "Management and Capital Allocation",
     "existing_growth_engines": "Existing Growth Engines",
     "industry_changes_and_value_allocation": "Industry Changes and Value Allocation",
@@ -126,6 +132,7 @@ SECTION_LABELS_EN = {
 # Backward-compatible export used by integrations.
 SECTION_LABELS = SECTION_LABELS_ZH
 SECTION_LABELS_HANT = {
+    "company_scope": "公司與研究口徑", "material_requests": "待補證問題", "accounting_risk": "會計風險",
     "management_and_capital_allocation": "管理層與資本配置", "existing_growth_engines": "現有增長引擎",
     "industry_changes_and_value_allocation": "行業變化與價值分配", "source_risk_review": "原件風險初讀", "valuation_and_sensitivity": "估值與敏感性",
     "evidence_and_methodology": "證據與研究方法",

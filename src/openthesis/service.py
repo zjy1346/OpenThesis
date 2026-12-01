@@ -1102,17 +1102,13 @@ class AppService:
             or saved_report_language
         )
         try:
-            read = self.storage.read_artifacts(run_id)
-            artifacts = list(read.records)
-            read_diagnostics.extend({**issue, "location": issue["path"]} for issue in read.issues)
+            stored_snapshot = self.storage.read_report_snapshot(run_id)
+            artifacts = list(stored_snapshot["records"])
+            read_diagnostics.extend({**issue, "location": issue["path"]} for issue in stored_snapshot["issues"])
         except Exception as exc:
             raise ReportReadError("REPORT_STORAGE_UNAVAILABLE") from exc
-        recovery_artifacts = list(artifacts)
-        try:
-            raw_revision = self.storage.latest_report_revision(run_id)
-        except Exception:
-            raw_revision = None
-            read_diagnostics.append({"code": "REPORT_STORAGE_UNAVAILABLE", "location": "report-revision"})
+        recovery_artifacts = list(stored_snapshot["recovery_records"])
+        raw_revision = stored_snapshot["revision"]
         report_revision_payload = raw_revision.get("payload") if isinstance(raw_revision, dict) else None
         if raw_revision is not None:
             try:
@@ -1159,6 +1155,7 @@ class AppService:
             revision_id=revision_id,
             revision_generation=revision_generation,
         )
+        projection_started = time.perf_counter()
         try:
             report_read = self._report_service.read(snapshot)
         except Exception as projection_error:
@@ -1188,6 +1185,7 @@ class AppService:
             )
         if report_read.run_id != run_id:
             raise ReportReadError("REPORT_IDENTITY_MISMATCH")
+        stored_snapshot["metrics"]["projection_seconds"] = time.perf_counter() - projection_started
         read_diagnostics.extend(report_read.diagnostics)
         try:
             completion = _report_completion_state(
@@ -1221,10 +1219,10 @@ class AppService:
             }
             read_diagnostics.append({"code": "RECOVERY_METADATA_UNAVAILABLE", "location": "recovery-plan"})
         try:
-            retryable_synthesis = _report_retryable(artifacts)
-            retryable_model_stages = _model_stages_retryable(artifacts, continuity)
-            synthesis_error_code = _synthesis_error_code(artifacts)
-            retryable_growth = _growth_retryable(artifacts)
+            retryable_synthesis = _report_retryable(recovery_artifacts)
+            retryable_model_stages = _model_stages_retryable(recovery_artifacts, continuity)
+            synthesis_error_code = _synthesis_error_code(recovery_artifacts)
+            retryable_growth = _growth_retryable(recovery_artifacts)
         except Exception:
             retryable_synthesis = retryable_model_stages = retryable_growth = False
             synthesis_error_code = ""
@@ -1256,8 +1254,24 @@ class AppService:
             if isinstance(overlay, dict) and overlay.get('mode') == 'financial-refresh-overlay':
                 financial_status['snapshot_stale'] = bool(financial_status['snapshot_stale']
                     or overlay.get('financial_refresh', {}).get('qualitative_snapshot_stale'))
+        reading = {}
+        document = report_read.document
+        if document is not None and document.research_intensity:
+            from .report_document import READING_DETAILS_SECTIONS
+            from .report_revisions import resolve_report_artifact, saved_review_available
+            details = [section.body for section in document.sections if section.is_visible
+                       and section.section_id in READING_DETAILS_SECTIONS]
+            selected_report = resolve_report_artifact(artifacts) or {}
+            reading = {"research_intensity": document.research_intensity,
+                "independent_review": document.independent_review,
+                "can_review_saved": saved_review_available(selected_report),
+                "financial_admission": (selected_report.get("content") or {}).get("financial_admission"),
+                "reading_details": "\n\n".join(details),
+                "reading_body": "\n\n".join(section.body for section in document.sections
+                    if section.is_visible and section.section_id not in READING_DETAILS_SECTIONS)}
         return {
             "run_id": run_id,
+            "report_read_metrics": stored_snapshot["metrics"],
             "call_plan": call_plan,
             "ticker": run["ticker"],
             "company_name": run["name"],
@@ -1281,6 +1295,7 @@ class AppService:
             "retryable_growth": retryable_growth,
             "recovery_plan": recovery_description,
             **completion,
+            **reading,
             "report_contract_version": report_read.report_contract_version,
             "report_revision_id": report_read.report_revision_id,
             "report_input_generation": report_read.report_input_generation,
@@ -1317,7 +1332,7 @@ class AppService:
 
     def research_diagnostics(self, run_id: str) -> dict[str, Any]:
         result = self.storage.research_diagnostics(run_id)
-        financial = self.financial_diagnostics(run_id)
+        financial = self.financial_diagnostics(run_id, include_research=False)
         result["app"] = financial["app"]
         result["company"] = financial["company"]
         result["financial"] = {"snapshot_kind": "historical" if financial["financial_status"].get("snapshot_stale") else "current",
@@ -1364,7 +1379,7 @@ class AppService:
             "text_characters": sum(len(text) for text in context.page_texts),
             "worker_diagnostics": list(context.worker_diagnostics)}
 
-    def financial_diagnostics(self, run_id: str) -> dict[str, Any]:
+    def financial_diagnostics(self, run_id: str, *, include_research: bool = True) -> dict[str, Any]:
         """Return a bounded, exportable diagnostic snapshot for one run.
 
         This endpoint intentionally contains identifiers and recovery metadata
@@ -1432,7 +1447,8 @@ class AppService:
             "company": safe_company,
             "financial_status": {
                 key: status.get(key)
-                for key in ("state", "expected_periods", "available_periods", "missing_periods",
+                for key in ("state", "annual_state", "interim_state", "overall_state", "interim_pending_periods",
+                            "expected_periods", "available_periods", "missing_periods",
                             "unverified_periods", "attempt_count", "last_stage", "updated_at",
                             "next_action", "snapshot_stale", "quality_summary", "failure_layer", "runtime_repair_required", "interim_nodes")
             },
@@ -1444,6 +1460,12 @@ class AppService:
                 for issue in status.get("issues", [])
             ],
             "active_compatibility_pack": pack,
+            # The financial export is often the only file a user attaches.
+            # Include source-free execution receipts so annual success cannot
+            # conceal an unsent synthesis or an empty received answer. Avoid
+            # recursively rebuilding this when the full research export calls
+            # us for its independent financial slice.
+            **({"research_execution": self.storage.research_diagnostics(run_id)} if include_research else {}),
         }
 
     def refresh_financial_report(
@@ -1830,15 +1852,18 @@ class AppService:
     ) -> dict[str, Any]:
         """Execute one planner-owned recovery and coalesce duplicate clicks."""
 
-        artifacts = self.storage.get_artifacts(run_id)
-        plan = self._recovery_planner.plan(
-            artifacts, self._continuity.snapshot(run_id), target=target,
-            request_states=self._recovery_wire_states(run_id),
-        )
+        artifacts = self.storage.read_report_snapshot(run_id)["recovery_records"]
+        continuity = self._continuity.snapshot(run_id)
+        request_states = self._recovery_wire_states(run_id)
+        plan = self._recovery_planner.plan(artifacts, continuity, target=target, request_states=request_states)
         if not plan.available:
-            raise ValueError("MODEL_STAGE_RESUME_NOT_AVAILABLE")
+            current_plan = self._recovery_planner.describe(artifacts, continuity, target=target, request_states=request_states)
+            return {"run_id": run_id, "recovery_plan": current_plan, "recovery_action_rejected": {
+                "code": "MODEL_STAGE_RESUME_NOT_AVAILABLE", "reason": plan.reason, "plan": current_plan}}
         if plan_hash and plan_hash != plan.plan_hash:
-            raise ValueError("MODEL_RECOVERY_PLAN_STALE")
+            current_plan = self._recovery_planner.describe(artifacts, continuity, target=target, request_states=request_states)
+            return {"run_id": run_id, "recovery_plan": current_plan, "recovery_action_rejected": {
+                "code": "MODEL_RECOVERY_PLAN_STALE", "latest_plan_hash": plan.plan_hash, "plan": current_plan}}
         key = (run_id, plan.plan_hash)
         model_identity = json.dumps(
             {
@@ -1881,6 +1906,19 @@ class AppService:
                     raise ValueError("an enabled model is required")
                 authorization_id = authorize_new_attempt(self.storage, run_id, plan.stages,
                                                         config.public_id, plan.plan_hash)
+            else:
+                from .research_execution.stage_status import read_stage_statuses
+                from .research_execution.retry_intents import authorize_known_retry
+                statuses = read_stage_statuses(artifacts, request_states=self._recovery_wire_states(run_id))
+                retry_stages = tuple(stage for stage in plan.stages if stage in statuses
+                    and statuses[stage].action and statuses[stage].action.code == "retry_generation")
+                if retry_stages:
+                    stored = self.storage.get_run(run_id)
+                    saved_payload = _decode_payload(stored.get("payload_json"))
+                    selected = model if isinstance(model, dict) and model else saved_payload.get("model_configuration")
+                    config = _model_config_from_request(selected)
+                    authorization_id = authorize_known_retry(self.storage, run_id, retry_stages,
+                        config.public_id, plan.plan_hash)
             result = operation(plan, authorization_id)
             self._continuity.checkpoint(
                 run_id, "model-recovery", StageOutcome.COMPLETE,
@@ -1963,6 +2001,16 @@ class AppService:
     def revalidate_saved_research(self, run_id: str, *, client_request_id: str | None = None) -> dict[str, Any]:
         return self._queue_operation(run_id, "revalidate_saved", client_request_id=client_request_id)
 
+    def review_saved_research(self, run_id: str, *, client_request_id: str | None = None) -> dict[str, Any]:
+        from .report_revisions import resolve_report_artifact, saved_review_available
+        artifacts = self.storage.read_report_snapshot(run_id)["records"]
+        artifact = resolve_report_artifact(artifacts) or {}
+        if not saved_review_available(artifact):
+            raise ValueError("RESEARCH_REVIEW_UNAVAILABLE")
+        return self._queue_operation(run_id, "model_recovery", {"target": "independent-review",
+                                     "report_artifact_id": artifact.get("artifact_id")},
+                                     client_request_id=client_request_id)
+
     def _revalidate_saved_research_once(self, run_id: str) -> dict[str, Any]:
         """Explicit zero-provider action; does not clear unknown wire history."""
         if any(item.get("active") for item in self._recovery_wire_states(run_id)):
@@ -1988,7 +2036,7 @@ class AppService:
         stored = self.storage.get_run(run_id)
         if stored is None:
             raise KeyError("research run not found")
-        artifacts = self.storage.get_artifacts(run_id)
+        artifacts = self.storage.read_research_working_set(run_id)
         payload = _decode_payload(stored.get("payload_json"))
         company_payload = payload.get("company")
         if not isinstance(company_payload, dict):
@@ -1999,11 +2047,12 @@ class AppService:
             raise ValueError("an enabled model is required")
         company = Company(**{**company_payload, "reporting_currency": str(company_payload.get("reporting_currency") or "")})
         retry_issues: list[dict[str, str]] = []
-        retry_facts = _canonical_retry_snapshot(self.storage, company, payload,
-                                               partial_issues=retry_issues)
-        filings = self.storage.get_filings(_financial_storage_key(company.to_dict()))
+        reviewing = resume_target == "independent-review"
+        retry_facts = () if reviewing else _canonical_retry_snapshot(self.storage, company, payload,
+                                                                    partial_issues=retry_issues)
         filing_evidence = []
-        if resume_target != "synthesis":
+        if resume_target not in {"synthesis", "independent-review"}:
+            filings = self.storage.get_filings(_financial_storage_key(company.to_dict()))
             saved_evidence = _saved_filing_evidence(artifacts, filings, company_cik=company.cik)
             current_evidence = _cached_filing_evidence(self.storage, filings, cache_only=local_only)
             filing_evidence = list({str(item.get("evidence_id")): item
@@ -2054,6 +2103,13 @@ class AppService:
             local_only=local_only,
             budget_only=budget_only,
         ), cancel_check=(lambda: self._task_cancelled(task)) if task else None, progress=resume_progress if task else None)
+        if local_only:
+            snapshot = self.storage.read_report_snapshot(run_id)
+            revision = snapshot["revision"] or {}
+            artifacts = _artifacts_for_report_projection(snapshot["records"], revision.get("payload"))
+            completed_run = self.storage.get_run(run_id)
+            return {**_report_completion_state(completed_run, artifacts, None),
+                    "report_revision_id": revision.get("revision_id")}
         return self.get_report(run_id, language=run.report_language)
 
     def _retry_research_growth_once(
@@ -2100,6 +2156,10 @@ class AppService:
         company = DEMO_COMPANY if mode == "demo" else _company_from_request(request.get("company"))
         selected_pack = self._select_pack(str(request.get("pack_id", "")))
         report_language = normalize_language(self.preferences().get("report_language", "zh-CN"))
+        from .research_execution.registry import OFFICIAL_RESEARCH_PACK
+        from .research_execution.research_options import DELIVERY_GRAPH, DEPTH_GRAPH, research_options
+        options = research_options(request.get("research_options"),
+                                   official=selected_pack.pack_id == OFFICIAL_RESEARCH_PACK)
         self.storage.save_company(company)
         run = ResearchRun(
             run_id=uuid.uuid4().hex,
@@ -2124,6 +2184,8 @@ class AppService:
                 "research_pack_content_identity": selected_pack.content_hash,
                 "annual_history_years": _research_history_years(request, selected_pack),
                 "run_envelope": envelope,
+                **({"official_graph": DELIVERY_GRAPH if mode == "company" else DEPTH_GRAPH,
+                    "research_options": options} if options else {}),
             },
         )
         job = _ResearchJob(
@@ -2136,6 +2198,7 @@ class AppService:
             "mode", "company", "pack_id", "model", "comparison_models", "compare_enabled",
             "parallel_agents", "valuation", "market_snapshot", "auto_market_snapshot",
             "download_filings", "allow_partial_research", "annual_history_years", "evidence_policy", "run_envelope",
+            "research_options",
         ) if key in request}
         request_payload["_legacy_vision_requested"] = bool(
             isinstance(request.get("vision_fallback"), dict) and request["vision_fallback"].get("enabled"))
@@ -2309,10 +2372,12 @@ class AppService:
                 config = _model_config_from_request(reference or {})
                 if config.enabled:
                     self._model_configuration_validator(config)
-            if (job.operation_type in {"research", "model_recovery"} and request.get("_resume_existing")) and any(item.get("unknown") or item.get("active")
-                    for item in self._recovery_wire_states(job.run_id)):
+            from .research_execution.research_options import DELIVERY_GRAPH
+            if (job.run.research_configuration.get("official_graph") != DELIVERY_GRAPH
+                    and job.operation_type in {"research", "model_recovery"} and request.get("_resume_existing")
+                    and any(item.get("unknown") or item.get("active") for item in self._recovery_wire_states(job.run_id))):
                 raise ResearchTaskYield("MODEL_REMOTE_RESULT_UNKNOWN")
-            self._resume_task_clock(job)
+            self._task_dispatcher.write_checkpoint(lambda: self._resume_task_clock(job))
             if job.operation_type == "research":
                 if request.get("_resume_existing") and any(item.get("artifact_type") == "agent-analysis"
                         for item in self.storage.get_artifacts(job.run_id)):
@@ -2336,8 +2401,10 @@ class AppService:
                         self.storage.save_run(job.run)
                         self._continuity.checkpoint(job.run_id, "created", StageOutcome.COMPLETE)
                     from .research_execution.call_budget import prepare_external_plan
+                    from .research_execution.registry import is_compact_official_run
                     with self.storage.connect() as db:
-                        prepare_external_plan(db, job.run_id, request.get("run_envelope"))
+                        prepare_external_plan(db, job.run_id, request.get("run_envelope"),
+                                              compact=is_compact_official_run(job.run))
                     self._run_research(job, request)
             elif job.operation_type in {"financial_retry", "financial_rebuild"}:
                 self._run_financial_retry_job(job, job.run_id, job.operation_type == "financial_rebuild")
@@ -2348,11 +2415,18 @@ class AppService:
             if job.shutdown_requested:
                 raise ResearchTaskYield("APPLICATION_EXITED", interrupted=True)
             if (job.operation_type in {"research", "model_recovery"} and job.run is not None
+                    and request.get("parameters", {}).get("target") != "independent-review"
                     and job.run.status is not RunStatus.COMPLETED):
                 plan = self.storage.model_call_plan(job.run_id) or {}
                 if plan.get("pending_budget_gaps"):
                     job.request_snapshot["_budget_resume"] = True
                     raise ResearchTaskYield("MODEL_RUN_PLAN_REQUIRES_APPROVAL")
+                if (job.run.status is RunStatus.PARTIAL and job.state == "completed"
+                        and request.get("mode") != "demo"):
+                    # The worker finishing is not complete research. Yield
+                    # through the existing durable checkpoint path so the
+                    # attention count, filter and resume capability agree.
+                    raise ResearchTaskYield(job.error_code or "RESEARCH_INCOMPLETE")
             if job.error_code in {"MODEL_CONFIGURATION_CHANGED", "MODEL_CONFIGURATION_ERROR",
                                   "MODEL_UNAUTHORIZED", "MODEL_RUN_PLAN_REQUIRES_APPROVAL",
                                   "MODEL_RUN_CALL_BUDGET_EXHAUSTED", "MODEL_RUN_INPUT_BUDGET_EXHAUSTED",
@@ -2369,13 +2443,17 @@ class AppService:
             raise
         finally:
             self._task_local.job_id = None
-            with self.storage.connect() as db:
-                row = db.execute("SELECT plan_json FROM model_run_call_plans WHERE run_id=?", (job.run_id,)).fetchone()
-                if row:
-                    plan = json.loads(row["plan_json"])
-                    plan.setdefault("execution_paused_at", time.time())
-                    db.execute("UPDATE model_run_call_plans SET plan_json=? WHERE run_id=?",
-                               (json.dumps(plan, ensure_ascii=False), job.run_id))
+            self._task_dispatcher.write_checkpoint(lambda: self._pause_task_clock(job.run_id), release=True)
+
+    def _pause_task_clock(self, run_id: str) -> None:
+        with self.storage.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT plan_json FROM model_run_call_plans WHERE run_id=?", (run_id,)).fetchone()
+            if row:
+                plan = json.loads(row["plan_json"])
+                plan.setdefault("execution_paused_at", time.time())
+                db.execute("UPDATE model_run_call_plans SET plan_json=? WHERE run_id=?",
+                           (json.dumps(plan, ensure_ascii=False), run_id))
 
     def _execute_queued_recovery(self, job: _ResearchJob) -> None:
         parameters = job.request_snapshot.get("parameters", {})
@@ -2384,18 +2462,41 @@ class AppService:
         if job.operation_type == "report_refresh":
             self._refresh_financial_report_once(job.run_id, language=parameters.get("language"))
         elif job.operation_type == "revalidate_saved":
-            self._revalidate_saved_research_once(job.run_id)
+            report = self._revalidate_saved_research_once(job.run_id)
+            job.operation_result = {
+                "state": "completed", "operation": "revalidate_saved",
+                "research_complete": report["research_complete"],
+                "report_readiness": report["report_readiness"],
+                "report_revision_id": report.get("report_revision_id"),
+            }
         else:
             target = parameters.get("target", "model-stages")
             budget_only = parameters.get("budget_only", False) or job.request_snapshot.get("_budget_resume", False)
-            if budget_only:
+            if target == "independent-review":
+                from .report_revisions import resolve_report_artifact, saved_review_available
+                artifact = resolve_report_artifact(self.storage.read_report_snapshot(job.run_id)["records"]) or {}
+                if (not saved_review_available(artifact)
+                        or parameters.get("report_artifact_id") != artifact.get("artifact_id")):
+                    raise ResearchTaskYield("RESEARCH_REVIEW_UNAVAILABLE")
+                report = self._retry_research_model_stages_once(job.run_id, model, resume_target=target)
+                job.operation_result = {"state": "completed", "operation": "independent-review",
+                                        "independent_review": report.get("independent_review")}
+            elif budget_only:
                 self._retry_research_model_stages_once(job.run_id, model, budget_only=True)
             else:
-                self._execute_recovery_plan(job.run_id, target=target, model=model,
+                recovered = self._execute_recovery_plan(job.run_id, target=target, model=model,
                     plan_hash=parameters.get("plan_hash"), confirm_new_attempt=parameters.get("confirm_new_attempt", False),
                     operation=lambda plan, authorization: self._retry_research_model_stages_once(
                         job.run_id, model, resume_target=plan.target, manual_authorization_id=authorization))
+                if recovered.get("recovery_action_rejected"):
+                    job.run = self._stored_task_run(job.run_id)
+                    job.operation_result = recovered["recovery_action_rejected"]
+                    raise ResearchTaskYield(job.operation_result["code"])
         job.run = self._stored_task_run(job.run_id)
+        if (job.operation_type != "revalidate_saved"
+                and parameters.get("target") != "independent-review"
+                and job.run is not None and job.run.status is RunStatus.PARTIAL):
+            raise ResearchTaskYield("RESEARCH_INCOMPLETE")
         self._update_job(job, state="completed", stage="completed", percent=100)
 
     def _task_cancelled(self, job: _ResearchJob) -> bool:
@@ -2436,9 +2537,11 @@ class AppService:
             request["_resume_existing"] = True
             # Persist the resumable request without changing ownership. The
             # store provides a private request update under the same row CAS.
-            with self.storage.connect() as db:
-                db.execute("UPDATE research_jobs SET request_snapshot_json=? WHERE job_id=? AND execution_owner=?",
-                    (json.dumps(request, ensure_ascii=False, allow_nan=False), job.job_id, self._task_dispatcher.owner))
+            def save_request():
+                with self.storage.connect() as db:
+                    db.execute("UPDATE research_jobs SET request_snapshot_json=? WHERE job_id=? AND execution_owner=?",
+                        (json.dumps(request, ensure_ascii=False, allow_nan=False), job.job_id, self._task_dispatcher.owner))
+            self._task_dispatcher.write_checkpoint(save_request, release=True)
         else:
             if isinstance(error, (ResearchCancelled, CancelledError)) or job.cancel_requested:
                 state, code = "cancelled", "RESEARCH_CANCELLED"
@@ -2447,7 +2550,8 @@ class AppService:
             self._update_job(job, state=state, stage=state, error_code=code, message=code)
 
     def _resume_task_clock(self, job: _ResearchJob) -> None:
-        waiting_since = job.request_snapshot.pop("_waiting_since", None)
+        request = deepcopy(job.request_snapshot)
+        waiting_since = request.pop("_waiting_since", None)
         with self.storage.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT plan_json FROM model_run_call_plans WHERE run_id=?", (job.run_id,)).fetchone()
@@ -2465,7 +2569,8 @@ class AppService:
                     db.execute("UPDATE model_run_call_plans SET plan_json=? WHERE run_id=?",
                                (json.dumps(plan, ensure_ascii=False), job.run_id))
             db.execute("UPDATE research_jobs SET request_snapshot_json=? WHERE job_id=? AND execution_owner=?",
-                (json.dumps(job.request_snapshot, ensure_ascii=False, allow_nan=False), job.job_id, self._task_dispatcher.owner))
+                (json.dumps(request, ensure_ascii=False, allow_nan=False), job.job_id, self._task_dispatcher.owner))
+        job.request_snapshot = request
 
     def resume_research_task(self, job_id: str, expected_revision: int, *, model=None,
                              use_current_vision_settings: bool = False) -> dict:
@@ -2473,6 +2578,12 @@ class AppService:
         if record is None:
             raise KeyError("research job not found")
         request = deepcopy(record["request_snapshot"])
+        parameters = request.get("parameters", {})
+        if (record.get("blocked_reason") == "MODEL_RECOVERY_PLAN_STALE"
+                and not parameters.get("confirm_new_attempt")):
+            current = (record.get("operation_result") or {}).get("plan") or {}
+            if current.get("available"):
+                parameters["plan_hash"] = current.get("plan_hash")
         if model is not None:
             _model_config_from_request(model)
             previous = request.get("model") if record["operation_type"] == "research" else request.get("parameters", {}).get("model")
@@ -2684,7 +2795,8 @@ class AppService:
             terminal = snapshot["state"] in {"completed", "failed", "cancelled"}
             if terminal:
                 job.terminal_write_revision = snapshot["revision"]
-        self.storage.save_research_job(snapshot)
+        self._task_dispatcher.write_checkpoint(lambda: self.storage.save_research_job(snapshot),
+            release=snapshot["state"] in {"completed", "failed", "cancelled", "waiting_input", "interrupted"})
         if terminal:
             with self._jobs_lock:
                 if job.terminal_write_revision == snapshot["revision"]:
@@ -3424,7 +3536,12 @@ def _latest_sec_verified_group(
                 replace(subject, reporting_currency=reporting_currency), [filing], group_facts,
             ), CompilationPolicy(reporting_currency=reporting_currency),
         )
-        if admitted.model_ready:
+        admitted_concepts = {fact.concept for fact in admitted.facts}
+        if (
+            admitted.model_ready
+            and not admitted.quarantined_facts
+            and concepts_cover_profile(admitted_concepts, required_concepts)
+        ):
             return admitted.facts
     return None
 
@@ -3509,43 +3626,13 @@ def _model_stages_retryable(
 
 
 def _synthesis_error_code(artifacts: list[dict[str, Any]]) -> str:
-    final = next(
-        (item for item in reversed(artifacts) if item.get("artifact_type") == "research-report"),
-        None,
-    )
-    content = final.get("content", {}) if isinstance(final, dict) else {}
-    if not isinstance(content, dict) or content.get("mode") != "synthesis-incomplete":
-        return ""
-    diagnostics = content.get("diagnostics")
-    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
-    if diagnostics.get("processing_phase") == "request_compilation":
-        return "MODEL_REQUEST_COMPILATION_FAILED"
-    provider_code = str(diagnostics.get("provider_error_code") or "")
-    if provider_code:
-        return provider_code[:80]
-    if diagnostics.get("parse_error_class") == "context_budget_exceeded":
-        return "MODEL_CONTEXT_CAPACITY"
-    if diagnostics.get("parse_error_class") == "provider_error":
-        return "MODEL_PROVIDER_ERROR"
-    return "MODEL_RESPONSE_INVALID"
+    return ResearchRecoveryPlanner().failure_code(artifacts, "synthesis")
 
 
 def _growth_retryable(artifacts: list[dict[str, Any]]) -> bool:
-    growth = next(
-        (item for item in reversed(artifacts) if item.get("artifact_type") == "growth-opportunities"),
-        None,
-    )
-    if not growth:
-        return False
-    content = growth.get("content", {})
-    if not isinstance(content, dict) or content.get("opportunities"):
-        return False
-    validation = content.get("_validation")
-    return content.get("_response_error") in {
-        "empty_content",
-        "invalid_json",
-        "invalid_shape",
-    } or (isinstance(validation, dict) and validation.get("passed") is False)
+    from .research_execution.stage_status import read_stage_statuses
+    status = read_stage_statuses(artifacts).get("growth-opportunities")
+    return bool(status and status.action and status.action.code == "retry_generation")
 
 
 def _serialize_pack(pack: ResearchPack) -> dict[str, str]:
@@ -4163,8 +4250,9 @@ def _financial_status(
     except (TypeError, ValueError):
         history_years = 5
 
+    known_filings = storage.get_filings(company_cik) if company_cik else []
     filings = [
-        item for item in storage.get_filings(company_cik)
+        item for item in known_filings
         if item.fiscal_period.upper() == "FY"
         and item.form_type.upper() in {"ANNUAL_REPORT", "10-K", "20-F", "40-F"}
     ] if company_cik else []
@@ -4454,6 +4542,7 @@ def _financial_status(
             "quality_class": quality_class(item),
             "scope": str(item.get("consolidated_scope", "unknown")),
             "currency": str(item.get("currency", "")),
+            "accession_number": str(item.get("accession_number", "")),
         }
         for item in interim_groups
     ]
@@ -4517,8 +4606,35 @@ def _financial_status(
         # Updating the executable is a changed recovery path. Don't let an old
         # failed build's label prevent the corrected build from reading again.
         next_action, retryable = 'retry_local_parse', True
+    # ``state`` remains the historical annual contract. Expose the independent
+    # interim boundary instead of letting a green annual summary attest every
+    # filing. Parent variants never count as separate required consolidated
+    # reports, and cannot poison an already verified consolidated period.
+    interim_periods = {}
+    filing_targets = {str(filing.accession_number): (str(filing.period_end), str(filing.fiscal_period))
+        for filing in known_filings}
+    for node in interim_nodes:
+        target = filing_targets.get(node["accession_number"])
+        if (node["scope"] == "parent" or node["fiscal_period"] == "FY"
+                or target and (node["period"], node["fiscal_period"]) != target):
+            continue
+        key = (node["period"], node["fiscal_period"])
+        interim_periods.setdefault(key, []).append(node["state"])
+    interim_pending = [f"{period} {fiscal}" for (period, fiscal), states in interim_periods.items()
+        if "verified" not in states]
+    interim_open = any(str(case.get("status", "open")) != "resolved" for case in recovery_cases
+        if case not in annual_recovery_cases)
+    interim_state = "warning" if interim_pending or interim_open else "complete" if interim_periods else "unavailable"
+    if interim_state == "warning" and not runtime_repair_required:
+        retryable = True
+        if next_action == "none":
+            next_action = "retry_failed_nodes"
     return {
         "state": state,
+        "annual_state": state,
+        "interim_state": interim_state,
+        "overall_state": "warning" if state == "complete" and interim_state == "warning" else state,
+        "interim_pending_periods": interim_pending,
         "retryable": retryable,
         "failure_layer": failure_layer,
         "runtime_repair_required": runtime_repair_required,

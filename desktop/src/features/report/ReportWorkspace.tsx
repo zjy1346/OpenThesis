@@ -68,6 +68,9 @@ type ReportCopy = {
   retryGrowthFailed: string;
   financialEvidenceStatus: string;
   financialComplete: string;
+  financialAnnualEvidence: string;
+  financialInterimEvidence: string;
+  financialInterimPending: string;
   financialIncomplete: string;
   financialMissingPeriods: string;
   financialAttempts: string;
@@ -173,7 +176,7 @@ export function stripReportPreamble(markdown: string): string {
   return lines.slice(cursor).join("\n");
 }
 
-export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynthesis, onRetryGrowth, onRetryRecoveryStage, onRevalidateSaved, onRetryFinancials, onRebuildFinancials, onRefreshFinancialReport, onConfigureCloud, onApproveBudgetGaps, suppressResearchActions = false, taskAction }: { report: ResearchReport; copy: ReportCopy; onRetryModelStages?: () => Promise<void>; onRetrySynthesis?: (model?: ModelSelection) => Promise<void>; onRetryGrowth?: () => Promise<void>; onRetryRecoveryStage?: (target: RecoveryStageTarget, model: ModelSelection, planHash: string, confirmNewAttempt?: boolean) => Promise<void>; onRevalidateSaved?: () => Promise<void>; onRetryFinancials?: () => Promise<void>; onRebuildFinancials?: () => Promise<void>; onRefreshFinancialReport?: () => Promise<void>; onConfigureCloud?: () => void; onApproveBudgetGaps?: (runId: string, planDigest: string, gapIds: string[], adaptiveChoice?: "keep" | "remove") => Promise<void>; suppressResearchActions?: boolean; taskAction?: { label: string; open: () => void } }) {
+export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynthesis, onRetryGrowth, onRetryRecoveryStage, onRevalidateSaved, onReviewSaved, onRetryFinancials, onRebuildFinancials, onRefreshFinancialReport, onConfigureCloud, onApproveBudgetGaps, suppressResearchActions = false, taskAction }: { report: ResearchReport; copy: ReportCopy; onRetryModelStages?: () => Promise<void>; onRetrySynthesis?: (model?: ModelSelection) => Promise<void>; onRetryGrowth?: () => Promise<void>; onRetryRecoveryStage?: (target: RecoveryStageTarget, model: ModelSelection, planHash: string, confirmNewAttempt?: boolean) => Promise<void>; onRevalidateSaved?: () => Promise<void>; onReviewSaved?: () => Promise<void>; onRetryFinancials?: () => Promise<void>; onRebuildFinancials?: () => Promise<void>; onRefreshFinancialReport?: () => Promise<void>; onConfigureCloud?: () => void; onApproveBudgetGaps?: (runId: string, planDigest: string, gapIds: string[], adaptiveChoice?: "keep" | "remove") => Promise<void>; suppressResearchActions?: boolean; taskAction?: { label: string; open: () => void } }) {
   const [displayedReport, setDisplayedReport] = useState(report);
   const [zoom, setZoom] = useState(1);
   const [technical, setTechnical] = useState(false);
@@ -194,7 +197,15 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
   const closeTimer = useRef<number | null>(null);
   const reportReadGeneration = useRef(0);
   const displayedRunId = useRef(report.run_id);
-  const reportBody = stripReportPreamble(displayedReport.markdown);
+  const [reviewRequest, setReviewRequest] = useState<"requesting" | "queued" | "error" | "">("");
+  const reportBody = stripReportPreamble(displayedReport.reading_body ?? displayedReport.markdown);
+  const reviewLanguage = displayedReport.report_language;
+  const reviewCopy = reviewLanguage === "en"
+    ? { action: "Run independent AI review", queued: "Independent review queued", error: "Could not queue the review", details: "Sources and corrections" }
+    : reviewLanguage === "zh-Hant"
+      ? { action: "追加獨立 AI 複核", queued: "獨立複核已排程", error: "無法排程複核", details: "來源與更正記錄" }
+      : { action: "追加独立 AI 复核", queued: "独立复核已排队", error: "未能排队复核", details: "来源与更正记录" };
+  useEffect(() => setReviewRequest(""), [displayedReport.run_id, displayedReport.report_revision_id]);
   const retryCopy = retryTarget === "model-stages"
     ? {
         retrying: copy.retryingModelStages,
@@ -389,7 +400,7 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
   ) ? (
     <div className="report-readiness-details">
       {readinessSections.length > 0 && <div><strong>{copy.reportReadinessMissingSections}:</strong> {readinessSections.join(", ")}</div>}
-      {readinessStages.length > 0 && <div><strong>{copy.reportReadinessMissingStages}:</strong> {readinessStages.join(", ")}</div>}
+      {readinessStages.length > 0 && <div>{copy.reportReadinessMissingStages}: <strong>{readinessStages[0]}</strong>{readinessStages.slice(1).map((label) => `, ${label}`)}</div>}
       {readinessRecovery && <div><strong>{copy.reportReadinessRecovery}:</strong> {readinessRecovery}</div>}
     </div>
   ) : null;
@@ -805,10 +816,15 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
         </section>
       )}
       {displayedReport.financial_status && (
-        <section className="financial-health" data-state={displayedReport.financial_status.state} aria-label={copy.financialEvidenceStatus}>
+        <section className="financial-health" data-state={displayedReport.financial_status.overall_state ?? displayedReport.financial_status.state} aria-label={copy.financialEvidenceStatus}>
           <div className="financial-health-copy">
             <strong>{copy.financialEvidenceStatus}</strong>
-            <span>{displayedReport.financial_status.state === "complete" ? copy.financialComplete : copy.financialIncomplete}</span>
+            <span>{copy.financialAnnualEvidence}: {displayedReport.financial_status.state === "complete" ? copy.financialComplete : copy.financialIncomplete}</span>
+            {displayedReport.financial_status.interim_state && displayedReport.financial_status.interim_state !== "unavailable" && (
+              <span>{copy.financialInterimEvidence}: {displayedReport.financial_status.interim_state === "complete"
+                ? copy.financialComplete
+                : copy.financialInterimPending.replace("{periods}", (displayedReport.financial_status.interim_pending_periods ?? []).join(", "))}</span>
+            )}
             {missingPeriodLabels.length > 0 && (
               <span>{copy.financialMissingPeriods.replace("{periods}", missingPeriodLabels.join(", "))}</span>
             )}
@@ -898,7 +914,23 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
           </div>
         </section>
       )}
-      {!noSubstantiveReport && <div className="report-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{reportBody}</ReactMarkdown></div>}
+      {!noSubstantiveReport && <div className="report-markdown">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{reportBody}</ReactMarkdown>
+        {displayedReport.reading_details && <details>
+          <summary>{reviewCopy.details}</summary>
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayedReport.reading_details}</ReactMarkdown>
+        </details>}
+        {!suppressResearchActions && onReviewSaved && displayedReport.can_review_saved && <div>
+            <button type="button" className="secondary-button"
+              disabled={reviewRequest === "requesting" || reviewRequest === "queued"}
+              onClick={() => {
+                setReviewRequest("requesting");
+                void onReviewSaved().then(() => setReviewRequest("queued"), () => setReviewRequest("error"));
+              }}>{reviewCopy.action}</button>
+            {reviewRequest === "queued" && <p role="status">{reviewCopy.queued}</p>}
+            {reviewRequest === "error" && <p role="alert">{reviewCopy.error}</p>}
+          </div>}
+      </div>}
     </article>
   );
 }

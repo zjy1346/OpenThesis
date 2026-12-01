@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -24,6 +25,40 @@ class GatewayFrameError(ValueError):
     def __init__(self, code: str, partial_content: str = ""):
         super().__init__(code)
         self.partial_content = partial_content
+        self.response_headers: dict = {}
+
+
+class GatewayDeadline:
+    def __init__(self, seconds: float, *, idle: bool, total_deadline: float | None, clock=time.monotonic):
+        self.clock = clock
+        self.seconds = seconds
+        self.idle = idle
+        self.total_deadline = total_deadline
+        self.expires_at = clock() + seconds
+        self.phase = "first_response"
+        self.connected = False
+
+    def observe(self, event: dict) -> None:
+        if not self.idle:
+            return
+        state = event["state"]
+        if (state == "connected" and not self.connected) or (
+            state in {"content", "reasoning"} and event.get("bytes", 0) > 0
+        ):
+            self.connected = True
+            self.phase = "stream_idle"
+            self.expires_at = self.clock() + self.seconds
+
+    def remaining(self) -> float:
+        now = self.clock()
+        if self.total_deadline is not None and now >= self.total_deadline:
+            raise GatewayFrameError("MODEL_TOTAL_DEADLINE")
+        phase_remaining = self.expires_at - now
+        if phase_remaining <= 0:
+            code = ("MODEL_STREAM_IDLE_TIMEOUT" if self.phase == "stream_idle"
+                    else "MODEL_FIRST_RESPONSE_TIMEOUT") if self.idle else "MODEL_TIMEOUT"
+            raise GatewayFrameError(code)
+        return min(phase_remaining, self.total_deadline - now) if self.total_deadline is not None else phase_remaining
 
 
 def _object(pairs):
@@ -46,6 +81,7 @@ class GatewayEventReader:
         self._pieces: list[str] = []
         self._body_bytes = 0
         self._legacy: dict | None = None
+        self.response_headers: dict = {}
 
     @property
     def partial_content(self) -> str:
@@ -101,6 +137,18 @@ class GatewayEventReader:
                 except Exception:
                     # UI bookkeeping cannot interrupt an already paid wire.
                     pass
+        elif kind == "response_headers":
+            status, request_id = data.get("http_status"), data.get("provider_request_id")
+            if (self.response_headers or type(status) is not int or not 100 <= status <= 599
+                    or request_id is not None and (not isinstance(request_id, str)
+                    or re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", request_id) is None)):
+                raise GatewayFrameError("MODEL_GATEWAY_EVENT_INVALID")
+            self.response_headers = {"http_status": status, "provider_request_id": request_id}
+            if self.activity:
+                try:
+                    self.activity({"state": "connected", "seq": seq, **self.response_headers})
+                except Exception:
+                    pass
         elif kind == "content":
             text = data.get("text")
             if not isinstance(text, str):
@@ -138,14 +186,21 @@ class GatewayEventReader:
 
 
 def receive_gateway_process(args: list[str], encoded: bytes, timeout: float, creationflags: int,
-                            context: dict, activity=None, cancel_check=None):
+                            context: dict, activity=None, cancel_check=None, *,
+                            track_idle=False, total_deadline=None):
     """Incremental bounded read with independently supervised stdin and stdout.
 
-    Neither a pipe write nor a blocked read can hide cancellation. The deadline
-    is a fixed total budget; remote heartbeats never extend it. No retry here.
+    Neither a pipe write nor a blocked read can hide cancellation.
+    Substantive events extend only the idle window.
     """
-    started = time.monotonic()
-    reader = GatewayEventReader(context, activity)
+    deadline = GatewayDeadline(timeout, idle=track_idle, total_deadline=total_deadline)
+
+    def observe(event):
+        deadline.observe(event)
+        if activity:
+            activity(event)
+
+    reader = GatewayEventReader(context, observe)
     process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, creationflags=creationflags)
     chunks: queue.Queue = queue.Queue(maxsize=16)
@@ -184,12 +239,19 @@ def receive_gateway_process(args: list[str], encoded: bytes, timeout: float, cre
     workers.start()
     try:
         eof = False
+        terminal_wait = None
         while not eof or process.poll() is None:
-            if cancel_check and cancel_check():
-                raise GatewayFrameError("MODEL_CANCELLED")
-            remaining = timeout - (time.monotonic() - started)
-            if remaining <= 0:
-                raise GatewayFrameError("MODEL_TIMEOUT")
+            if reader.terminal is not None:
+                # A framed terminal is already received. Give the child a
+                # bounded drain window so cancellation cannot discard it.
+                terminal_wait = terminal_wait or time.monotonic() + 2
+                remaining = terminal_wait - time.monotonic()
+                if remaining <= 0:
+                    break
+            else:
+                if cancel_check and cancel_check():
+                    raise GatewayFrameError("MODEL_CANCELLED")
+                remaining = deadline.remaining()
             try:
                 item = chunks.get(timeout=min(0.1, remaining))
             except queue.Empty:
@@ -204,9 +266,11 @@ def receive_gateway_process(args: list[str], encoded: bytes, timeout: float, cre
         completed = subprocess.CompletedProcess(args, int(process.returncode or 0),
             json.dumps(response, ensure_ascii=False).encode("utf-8"), b"")
         completed.partial_content = reader.partial_content
+        completed.response_headers = reader.response_headers
         return completed
     except GatewayFrameError as exc:
         exc.partial_content = reader.partial_content
+        exc.response_headers = reader.response_headers
         raise
     finally:
         stopped.set()

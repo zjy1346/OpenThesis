@@ -223,7 +223,7 @@ def _migrate_adaptive(db, run_id, current, choice):
     return plan_status(db, run_id)
 
 
-def prepare_plan(db, run_id, stage_ids, input_estimate=None, *, request_plan=None, envelope=None):
+def prepare_plan(db, run_id, stage_ids, input_estimate=None, *, request_plan=None, envelope=None, compact=False):
     """Freeze source/task identities, not a quota inferred from a forecast."""
     stages = sorted(set(stage_ids))
     calls = len(stages) * 3 + 2
@@ -231,13 +231,15 @@ def prepare_plan(db, run_id, stage_ids, input_estimate=None, *, request_plan=Non
     limits = user_envelope(envelope)
     plan = {"schema": "research-call-plan-v4-adaptive", "stage_ids": stages,
             "generation_calls": len(stages), "verification_batches": len(stages) * 2,
-            "repair_calls": None, "repair_calls_per_stage": None, "max_calls": limits["max_calls"],
+            "repair_calls": None, "repair_calls_per_stage": None, "max_calls": _run_call_limit(limits, compact),
             "max_input_estimate": limits["max_input_tokens"], "max_output_tokens": limits["max_output_tokens"],
             "policy": "adaptive", "user_envelope": limits, "user_hard_limits": limits["user_hard_limits"],
             "limit_source": limits["limit_source"], "started_at": time.time(), "workload_fits": True,
             "forecast": {"max_calls": calls, "max_input_estimate": calls * estimate if estimate else None,
                 "max_output_tokens": calls * 65_536, "expected_seconds": 1200},
             "input_counting": "planning_estimate_not_supplier_usage", "usage_unknown_keeps_reservation": True}
+    if compact:
+        plan["automatic_call_ceiling"] = 12
     if request_plan is not None:
         rows = list(request_plan)
         if (any(not isinstance(row, dict) or row.get("stage_id") not in stages
@@ -259,7 +261,7 @@ def prepare_plan(db, run_id, stage_ids, input_estimate=None, *, request_plan=Non
             "verification_batches": sum(row["purpose"] == "semantic_verification" for row in rows),
             "user_envelope": limits, "user_hard_limits": limits["user_hard_limits"], "limit_source": limits["limit_source"],
             "workload_bounds": workload, "forecast": {**workload, "expected_seconds": 1200},
-            "max_calls": limits["max_calls"], "max_input_estimate": limits["max_input_tokens"],
+            "max_calls": _run_call_limit(limits, compact), "max_input_estimate": limits["max_input_tokens"],
             "max_output_tokens": limits["max_output_tokens"],
             "basis": "compiled_role_packet_plus_explicit_dependency_output_estimate; verification_source_workload; not_supplier_usage"}
         if previous and previous.get("compilation_pending"):
@@ -271,16 +273,25 @@ def prepare_plan(db, run_id, stage_ids, input_estimate=None, *, request_plan=Non
                (run_id, canonical_json(plan)))
 
 
-def prepare_external_plan(db, run_id, envelope=None):
+def _run_call_limit(limits, compact):
+    explicit = limits["max_calls"]
+    if compact:
+        return 12 if explicit is None else min(12, explicit)
+    return explicit
+
+
+def prepare_external_plan(db, run_id, envelope=None, *, compact=False):
     """Early vision uses the same ledger before text materials are compiled."""
     limits = user_envelope(envelope)
     plan = {"schema": "research-call-plan-v4-adaptive", "policy": "adaptive", "compilation_pending": True,
         "stage_ids": [], "generation_calls": 0, "verification_batches": 0,
-        "repair_calls": None, "repair_calls_per_stage": None, "max_calls": limits["max_calls"],
+        "repair_calls": None, "repair_calls_per_stage": None, "max_calls": _run_call_limit(limits, compact),
         "max_input_estimate": limits["max_input_tokens"], "max_output_tokens": limits["max_output_tokens"],
         "user_envelope": limits, "user_hard_limits": limits["user_hard_limits"], "limit_source": limits["limit_source"],
         "forecast": {"expected_seconds": 1200}, "workload_fits": True, "started_at": time.time(),
         "usage_unknown_keeps_reservation": True, "input_counting": "planning_estimate_not_supplier_usage"}
+    if compact:
+        plan["automatic_call_ceiling"] = 12
     db.execute("INSERT INTO model_run_call_plans VALUES(?,?) ON CONFLICT(run_id) DO NOTHING", (run_id, canonical_json(plan)))
 
 
@@ -306,6 +317,22 @@ def reserve(db, run_id, context, *, purpose, input_estimate, output_limit, trigg
     repairs = [item for item in prior if item["purpose"] in REPAIR_PURPOSES]
     is_repair = purpose in REPAIR_PURPOSES
     stage = context["stage_id"]
+    if plan.get("automatic_call_ceiling") is not None:
+        approved = db.execute("""SELECT 1 FROM model_budget_gaps WHERE run_id=? AND request_id=?
+            AND state IN ('approved','consumed')""", (run_id, context["request_id"])).fetchone()
+        if not approved and purpose == "semantic_verification" and sum(
+                item["purpose"] == purpose for item in prior) >= 2:
+            raise ProviderError("Automatic proof batches exhausted", code="MODEL_RUN_VERIFICATION_BUDGET_EXHAUSTED",
+                                not_sent=True)
+        if not approved and (is_repair or purpose in {"material_coverage", "transport_retry"}):
+            remaining = plan["max_calls"] - len(prior)
+            generated = {item["stage_id"] for item in prior if item["purpose"] == "generation"}
+            planned = {item["stage_id"] for item in plan.get("request_plan", ()) if item["purpose"] == "generation"}
+            planned_proofs = min(2, plan.get("verification_batches", 0))
+            proof_slots = max(0, planned_proofs - sum(item["purpose"] == "semantic_verification" for item in prior))
+            if remaining <= len(planned - generated) + proof_slots:
+                raise ProviderError("Remaining calls are reserved for generation and proof",
+                                    code="MODEL_RUN_PLAN_REQUIRES_APPROVAL", not_sent=True)
     if not adaptive and is_repair and (len(repairs) >= plan["repair_calls"] or
             sum(item["stage_id"] == stage for item in repairs) >= plan["repair_calls_per_stage"]):
         raise ProviderError("Automatic repair budget exhausted", code="MODEL_RUN_REPAIR_BUDGET_EXHAUSTED")
@@ -351,9 +378,14 @@ def reserve(db, run_id, context, *, purpose, input_estimate, output_limit, trigg
         previous = db.execute("""SELECT r.state FROM model_work_items w JOIN model_call_reservations r
             ON r.request_id=w.request_id AND r.attempt_id=w.attempt_id
             WHERE w.run_id=? AND w.work_digest=?""", (run_id, identity)).fetchone()
-        if previous and previous["state"] != "not_sent":
+        from .retry_intents import repeat_permission
+        permission = repeat_permission(db, context) if purpose == "generation" else False
+        if previous and previous["state"] != "not_sent" and not permission:
             raise ProviderError("The same semantic work has no new progress", code="MODEL_WORK_ITEM_NO_PROGRESS", not_sent=True)
         semantic_work = (identity, work)
+    if purpose == "generation":
+        from .retry_intents import repeat_permission
+        repeat_permission(db, context, consume=True)
     db.execute("INSERT INTO model_call_reservations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (run_id, context["request_id"], context["attempt_id"], stage, context["generation"], purpose,
          input_estimate, output_limit, None, None, "reserved", context["request_id"].partition(":repair:")[0], trigger))
@@ -367,6 +399,9 @@ def reserve(db, run_id, context, *, purpose, input_estimate, output_limit, trigg
                 ("max_input_estimate", sum(i["input_actual"] if i["input_actual"] is not None else i["input_estimate"] for i in prior) + input_estimate),
                 ("max_output_tokens", sum(i["output_actual"] if i["output_actual"] is not None else i["output_limit"] for i in prior) + output_limit)):
             forecast[key] = max(forecast.get(key) or 0, used)
+        if plan.get("automatic_call_ceiling") is not None and forecast != plan.get("forecast"):
+            plan["forecast_revisions"] = [*plan.get("forecast_revisions", ()), {
+                "physical_calls_reserved": len(prior) + 1, "purpose": purpose, "forecast": forecast}]
         plan["forecast"] = forecast
         plan["initial_forecast"] = plan.get("initial_forecast", {**plan.get("workload_bounds", {}), "expected_seconds": 1200})
         db.execute("UPDATE model_run_call_plans SET plan_json=? WHERE run_id=?", (canonical_json(plan), run_id))
@@ -397,16 +432,17 @@ def settle(db, context, usage, state, *, reasoning_in_output=None):
         return value if type(value) is int and value >= 0 else None
     output = known("output_tokens")
     reasoning = known("reasoning_tokens")
-    # Unknown inclusion is conservatively charged to the local budget, never
-    # represented as a supplier bill. Separately billed reasoning cannot vanish.
-    if output is not None and reasoning is not None and reasoning_in_output is not True:
+    if output is not None and reasoning is not None and reasoning_in_output is False:
         output += reasoning
-    incomplete_reasoning = output is not None and reasoning is None and reasoning_in_output is not True
+    incomplete_reasoning = output is not None and (
+        reasoning_in_output is None or reasoning_in_output is False and reasoning is None)
     if incomplete_reasoning:
+        # Unknown inclusion retains the reservation without adding overlapping
+        # counters. The diagnostic still exposes the original wire values.
         reservation = db.execute("SELECT output_limit FROM model_call_reservations WHERE request_id=? AND attempt_id=?",
             (context["request_id"], context["attempt_id"])).fetchone()
         if reservation:
-            output = max(output, reservation[0])
+            output = max(output, reasoning or 0, reservation[0])
     db.execute("""UPDATE model_call_reservations SET input_actual=?,output_actual=?,state=?
         WHERE request_id=? AND attempt_id=?""",
         (known("input_tokens"), output,

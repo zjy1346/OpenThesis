@@ -20,7 +20,7 @@ from .domain import (
 )
 
 # Shared source/parser semantics used by both extraction and validation.
-PDF_PARSER_VERSION = "financial-ingestion-ast-v33"
+PDF_PARSER_VERSION = "financial-ingestion-ast-v34"
 ROE_ROW_MAPPING_VERSION = "roe-row-v2"
 STATEMENT_FOR = {
     "revenue": "income_statement", "net_income": "income_statement",

@@ -342,7 +342,15 @@ class RecoveryRepository:
             self._owned(db, plan, token, now)
             row = db.execute("SELECT * FROM recovery_actions WHERE action_id=? AND plan_id=?",
                              (action_id, plan.plan_id)).fetchone()
-            if row is None or row["state"] != RecoveryState.VALIDATING:
+            if row is None:
+                return None
+            # A returned body observed before local parsing is already a
+            # durable pending candidate, even if its producer then crashed.
+            pending = json.loads(row["validation_json"] or "{}").get("pending") is True
+            if row["state"] != RecoveryState.VALIDATING and not (
+                    row["response_received"] and pending and row["result_json"]
+                    and row["state"] in {RecoveryState.RUNNING, RecoveryState.FAILED_INTERNAL, RecoveryState.NEEDS_ACTION}
+                    and (not row["lease_until"] or row["lease_until"] <= now)):
                 return None
             saved = self._decode_saved_candidate(db, plan, action, row, allow_rejected=self.revalidate_rejected)
             if saved is None:
@@ -395,7 +403,7 @@ class RecoveryRepository:
 
     def observe_candidate(self, plan: RecoveryPlan, action: RecoveryAction, token: str,
                           now: float, *, candidate: dict[str, Any],
-                          artifact_ids: tuple[str, ...]) -> None:
+                          artifact_ids: tuple[str, ...], receipt: dict | None = None) -> None:
         """Preserve a returned observation without granting publication rights.
 
         A head change, cancellation or lease expiry does not erase a response
@@ -408,6 +416,8 @@ class RecoveryRepository:
         result = {"identity": self.candidate_identity(plan, action),
                   "candidate": candidate, "artifact_ids": artifact_ids}
         candidate_document_json(result)
+        if receipt is not None and receipt.get("response_received") is not True:
+            raise ValueError("RECOVERY_RESPONSE_RECEIPT_UNPROVEN")
         validation = {"passed": False, "pending": True,
                       "candidate_sha256": candidate_fingerprint(
                           candidate, artifact_ids, result["identity"])}
@@ -432,6 +442,11 @@ class RecoveryRepository:
                 db.execute("""UPDATE recovery_actions SET result_json=?,validation_json=?
                     WHERE action_id=? AND plan_id=? AND lease_token=? AND result_json IS NULL""",
                     (encoded, candidate_json(validation), action_id, plan.plan_id, token))
+                if receipt is not None:
+                    db.execute("UPDATE recovery_actions SET response_received=1,response_receipt_json=? WHERE action_id=?",
+                        (candidate_json(receipt), action_id))
+                    self._event(db, plan.plan_id, "model-call-observed",
+                        {"receipt": receipt, "owner_digest": digest(token)}, now, action_id)
 
     def checkpoint_candidate(self, plan: RecoveryPlan, action: RecoveryAction, token: str,
                              now: float, *, usage: Usage, candidate: dict[str, Any],

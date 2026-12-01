@@ -20,6 +20,7 @@ class ProviderError(RuntimeError):
         code: str = "MODEL_ERROR",
         retry_after_seconds: int | float | None = None,
         http_status: int | None = None,
+        provider_request_id: str | None = None,
         response_received: bool = False,
         processing_phase: str = "",
         content_path: str = "",
@@ -32,6 +33,7 @@ class ProviderError(RuntimeError):
         self.code = code
         self.retry_after_seconds = retry_after_seconds
         self.http_status = http_status
+        self.provider_request_id = provider_request_id
         self.response_received = response_received
         self.processing_phase = processing_phase
         self.content_path = content_path
@@ -230,7 +232,9 @@ class RustModelGatewayProvider:
         from .research_execution.input_budget import InputBudgetState
         self._input_budget = InputBudgetState()
         self._output_budget: int | None = None
+        self._thinking: tuple[str, str] | None = None
         self._output_observations: list[tuple[int, int]] = []
+        self._output_terminations: list[tuple[int, int | None]] = []
 
     @property
     def input_bytes_per_token(self) -> float:
@@ -242,11 +246,15 @@ class RustModelGatewayProvider:
     def observe_input_usage(self, **usage) -> None:
         self._input_budget.observe(**usage)
 
-    def observe_output_usage(self, output_tokens=None, reasoning_tokens=None, reasoning_in_output=None):
-        if (type(output_tokens) is not int or output_tokens < 0 or type(reasoning_tokens) is not int
-                or reasoning_tokens < 0 or type(reasoning_in_output) is not bool):
+    def observe_output_usage(self, output_tokens=None, reasoning_tokens=None, reasoning_in_output=None, answer_tokens=None):
+        if type(reasoning_tokens) is not int or reasoning_tokens < 0:
             return
-        visible = output_tokens - reasoning_tokens if reasoning_in_output else output_tokens
+        if type(answer_tokens) is int and answer_tokens >= 0:
+            visible = answer_tokens
+        elif type(output_tokens) is int and type(reasoning_in_output) is bool:
+            visible = output_tokens - reasoning_tokens if reasoning_in_output else output_tokens
+        else:
+            return
         if visible < 0:
             return
         self._output_observations.append((visible, reasoning_tokens))
@@ -254,10 +262,29 @@ class RustModelGatewayProvider:
 
     def output_allowance(self, visible_target: int, initial_reasoning_estimate: int) -> int:
         """A route-observed forecast, never a claim about vendor capability."""
-        if not self._output_observations:
-            return visible_target + initial_reasoning_estimate
-        return max(visible_target + reasoning if visible == 0 else math.ceil(
+        predicted = (max(visible_target + reasoning if visible == 0 else math.ceil(
             visible_target * (visible + reasoning) / visible) for visible, reasoning in self._output_observations)
+            if self._output_observations else visible_target + initial_reasoning_estimate)
+        # A confirmed cutoff is useful even when the supplier does not split
+        # answer/reasoning usage. This forecasts delivery, not billed tokens.
+        ceilings = []
+        for applied, ceiling in self._output_terminations:
+            predicted = max(predicted, applied * 2)
+            if ceiling is not None:
+                ceilings.append(ceiling)
+        if ceilings:
+            predicted = min(predicted, min(ceilings))
+        return predicted
+
+    def observe_output_termination(self, *, finish_reason=None, applied_budget=None, hard_limit=None):
+        if (finish_reason not in {"length", "max_tokens", "max_output_tokens"}
+                or type(applied_budget) is not int or applied_budget <= 0):
+            return
+        ceiling = hard_limit if type(hard_limit) is int and hard_limit > 0 else None
+        observation = (applied_budget, ceiling)
+        if observation not in self._output_terminations:
+            self._output_terminations.append(observation)
+            del self._output_terminations[:-16]
 
     def for_output_budget(self, tokens: int):
         if type(tokens) is not int or not 1 <= tokens <= 2_147_483_647:
@@ -265,6 +292,11 @@ class RustModelGatewayProvider:
         scoped = copy(self)
         scoped._output_budget = tokens
         scoped.reserved_output_tokens = tokens
+        return scoped
+
+    def for_thinking(self, requested: str, effective: str):
+        scoped = copy(self)
+        scoped._thinking = (requested, effective)
         return scoped
 
     def for_request_budget(self, deadline: float, cancel_check=None):
@@ -340,6 +372,9 @@ class RustModelGatewayProvider:
         self, system_prompt: str, user_prompt: str, *, json_mode: bool = True,
     ) -> dict[str, Any]:
         """Exactly one text wire attempt; its owner journals any compensation."""
+        return self._invoke_gateway(self._text_request(system_prompt, user_prompt, json_mode=json_mode))
+
+    def _text_request(self, system_prompt, user_prompt, *, json_mode):
         request = {
             "operation": "generate",
             "configured_model_id": self.config.configured_model_id,
@@ -351,7 +386,18 @@ class RustModelGatewayProvider:
         }
         if self._output_budget is not None:
             request["max_output_tokens"] = self._output_budget
-        return self._invoke_gateway(request)
+        if self._thinking is not None:
+            request["thinking_requested"], request["thinking_level"] = self._thinking
+        return request
+
+    def _serialize_gateway_request(self, request):
+        if self._event_context is not None:
+            request = {**request, "event_context": self._event_context}
+        return json.dumps(request, ensure_ascii=False).encode("utf-8")
+
+    def measure_text_request_body(self, system_prompt, user_prompt, *, json_mode=True):
+        return len(self._serialize_gateway_request(
+            self._text_request(system_prompt, user_prompt, json_mode=json_mode)))
 
     def generate_vision(
         self,
@@ -396,9 +442,7 @@ class RustModelGatewayProvider:
         if not self.config.enabled:
             raise ProviderError("未选择已配置模型。", code="MODEL_CONFIGURATION_ERROR")
         path = self._validated_gateway_path()
-        if self._event_context is not None:
-            request = {**request, "event_context": self._event_context}
-        encoded = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        encoded = self._serialize_gateway_request(request)
         if len(encoded) > 16 * 1024 * 1024:
             raise ProviderError(
                 "模型请求超过网关大小限制。",
@@ -406,10 +450,13 @@ class RustModelGatewayProvider:
                 not_sent=True,
             )
         timeout_seconds = max(5, min(600, int(self.config.timeout_seconds))) + 20
+        event_text = self._event_context is not None and request.get("operation") == "generate"
         if self._request_deadline is not None:
-            timeout_seconds = min(timeout_seconds, self._request_deadline - time.monotonic())
-            if timeout_seconds <= 0:
-                raise ProviderError("模型请求预算已耗尽。", retryable=True, code="MODEL_TIMEOUT")
+            remaining = self._request_deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError("模型请求预算已耗尽。", code="MODEL_TOTAL_DEADLINE", not_sent=True)
+            if not event_text:
+                timeout_seconds = min(timeout_seconds, remaining)
         options: dict[str, Any] = {
             "args": [str(path), "--model-gateway"],
             "input": encoded,
@@ -427,14 +474,16 @@ class RustModelGatewayProvider:
                     completed = receive_gateway_process(options["args"], encoded, timeout_seconds,
                         int(options.get("creationflags", 0)), self._event_context,
                         self._activity_callback, lambda: bool((self._cancel_check and self._cancel_check())
-                            or (self._call_cancel_check and self._call_cancel_check())))
+                            or (self._call_cancel_check and self._call_cancel_check())),
+                        track_idle=event_text, total_deadline=self._request_deadline)
                 except GatewayFrameError as exc:
                     code = str(exc)
                     if (code == "MODEL_CANCELLED" and self._call_cancel_check and self._call_cancel_check()
                             and not (self._cancel_check and self._cancel_check())):
                         code = "MODEL_CALL_CANCELLED"
                     raise ProviderError("模型调用未取得完整终态；不会自动重发。", code=code,
-                        retryable=False, partial_content=exc.partial_content) from exc
+                        retryable=False, partial_content=exc.partial_content,
+                        provider_request_id=exc.response_headers.get("provider_request_id")) from exc
             else:
                 completed = (
                     self._run_cancellable_gateway(
@@ -500,6 +549,7 @@ class RustModelGatewayProvider:
                 code=code,
                 retry_after_seconds=retry_after_seconds,
                 http_status=error.get("http_status") if type(error.get("http_status")) is int else None,
+                provider_request_id=getattr(completed, "response_headers", {}).get("provider_request_id"),
                 partial_content=getattr(completed, "partial_content", ""),
                 not_sent=error.get("delivery_state") == "not_sent",
             )

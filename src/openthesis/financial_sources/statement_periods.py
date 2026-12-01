@@ -5,6 +5,7 @@ This module records declarations; it does not guess a calendar year end.
 """
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date
 import hashlib
@@ -25,6 +26,27 @@ _MONTHS = "January February March April May June July August September October N
 _MONTH_DAY = re.compile(r"\b(" + "|".join(_MONTHS) + r")\s+(\d{1,2})\b", re.I)
 _DAY_MONTH = re.compile(r"\b(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b", re.I)
 _NUMERIC_DATE = re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})/(20\d{2})(?!\d)")
+_CN_MONTH_INTERVAL = re.compile(
+    r"(20\d{2})年(?:前[一二三四]季度|第[一二三四]季度)?[（(]?"
+    r"(\d{1,2})[-－—–至到](\d{1,2})月[）)]?"
+)
+
+
+def chinese_month_interval(header: str) -> tuple[date, date] | None:
+    """Read a bounded month range printed in a Chinese statement header."""
+    compact = re.sub(r"\s+", "", header)
+    match = _CN_MONTH_INTERVAL.fullmatch(compact)
+    if match is None or compact.count("（") + compact.count("(") != compact.count("）") + compact.count(")"):
+        return None
+    year, first, last = map(int, match.groups())
+    if not 1 <= first <= last <= 12:
+        return None
+    quarter = re.search(r"(前|第)([一二三四])季度", compact)
+    if quarter:
+        end_month = 3 * ("一二三四".index(quarter[2]) + 1)
+        if (first, last) != (1 if quarter[1] == "前" else end_month - 2, end_month):
+            return None
+    return date(year, first, 1), date(year, last, monthrange(year, last)[1])
 
 
 def column_period_years(header: str) -> frozenset[int]:
@@ -162,6 +184,14 @@ def statement_period_declarations(page_texts: Sequence[str]) -> tuple[StatementP
             header = [line for _, _, line in lines[title + 1:header_end]]
             duration_months = None
             for index, line in enumerate(header):
+                interval = chinese_month_interval(line)
+                if interval and heading.kind in {"income_statement", "cash_flow", "comprehensive_income"}:
+                    start, end = interval
+                    declaration = StatementPeriodDeclaration(
+                        page_number, end.isoformat(), line, end.month - start.month + 1)
+                    if declaration not in declarations:
+                        declarations.append(declaration)
+                    continue
                 numeric_tokens = [item.group() for item in _NUMERIC_DATE.finditer(line)]
                 tokens = list(dict.fromkeys((*_date_tokens(line), *numeric_tokens)))
                 # Chinese/numeric dates are permitted only in a dates-only

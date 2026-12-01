@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from ..resilience.contracts import digest, plain_json_value
-from .registry import StageRegistry, StageSpec
+from .registry import ACCEPTED_CONCLUSIONS_INPUT, StageRegistry, StageSpec
 
 
 class StageExecutionCancelled(RuntimeError):
@@ -65,6 +65,13 @@ def dependency_findings(value: Any, _memo=None, *, legacy_order=False) -> Any:
 
 
 def dependency_request_values(spec: StageSpec, dependencies: Mapping[str, "StageResult"], *, legacy_order=False) -> dict:
+    from .registry import COMPACT_CANDIDATE_INPUT
+    if COMPACT_CANDIDATE_INPUT in spec.input_contracts and ACCEPTED_CONCLUSIONS_INPUT not in spec.input_contracts:
+        return {**{key: dependency_findings(dependencies[key].candidate, legacy_order=legacy_order)
+                   for key in spec.depends_on if key in dependencies},
+                "_dependency_gaps": [{"stage_id": key, "state": "candidate_unavailable"}
+                    for key in spec.optional_dependencies if key in dependencies
+                    and (not dependencies[key].has_candidate or dependencies[key].candidate.get("_response_error"))]}
     values = {key: dependency_findings(dependencies[key].validation.trusted_output, legacy_order=legacy_order)
               for key in spec.depends_on if key in dependencies}
     if spec.optional_dependencies:
@@ -133,8 +140,13 @@ def stage_material_identities(registry: StageRegistry, inputs: dict, scoped_inpu
                 legacy_value = {**value, "context_json": value["context_json"].legacy_text()}
             else:
                 legacy_value = value
-            identities[key] = digest(legacy_value if legacy else {k: v for k, v in value.items()
-                if k not in {"research_verification_contract", "ui_language"}})
+            from .registry import COMPACT_CANDIDATE_INPUT
+            if COMPACT_CANDIDATE_INPUT in spec.input_contracts:
+                identities[key] = digest({name: value[name] for name in (
+                    "context_json", "report_language", "research_coverage_contract")})
+            else:
+                identities[key] = digest(legacy_value if legacy else {k: v for k, v in value.items()
+                    if k not in {"research_verification_contract", "ui_language"}})
         result[spec.stage_id] = identities[key]
     return result
 
@@ -189,6 +201,7 @@ class StageExecutor:
         candidate_verifier: Callable[..., StageResult] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress: Callable[[str, str], None] | None = None,
+        local_handlers: frozenset[str] = frozenset(),
     ):
         self.handlers = MappingProxyType(dict(handlers))
         self.validators = MappingProxyType(dict(validators))
@@ -203,6 +216,7 @@ class StageExecutor:
         self.candidate_verifier = candidate_verifier
         self.cancel_check = cancel_check or (lambda: False)
         self.progress = progress or (lambda _stage, _state: None)
+        self.local_handlers = local_handlers
 
     def _check_cancelled(self) -> None:
         if self.cancel_check():
@@ -217,6 +231,7 @@ class StageExecutor:
         execution_fingerprints: Mapping[str, str] | None = None,
         propagate_invalidation: bool = True,
         local_only: bool = False,
+        local_stage_ids: tuple[str, ...] = (),
         revalidation_candidates: Mapping[str, StageResult] | None = None,
         stage_inputs: Mapping[str, dict[str, Any]] | None = None,
     ) -> dict[str, StageResult]:
@@ -225,6 +240,9 @@ class StageExecutor:
         if not isinstance(execution_fingerprint, str):
             raise ValueError("STAGE_EXECUTION_FINGERPRINT_INVALID")
         fingerprints = dict(execution_fingerprints or {})
+        local_stages = frozenset(local_stage_ids)
+        if local_stages - {spec.stage_id for spec in registry.stages}:
+            raise ValueError("STAGE_LOCAL_SCOPE_INVALID")
         if (set(fingerprints) - {spec.stage_id for spec in registry.stages}
                 or any(not isinstance(value, str) or not value for value in fingerprints.values())
                 or not isinstance(propagate_invalidation, bool)):
@@ -259,7 +277,10 @@ class StageExecutor:
                             legacy_material_identity=legacy_inputs.get(spec.stage_id))):
                     fingerprints[spec.stage_id] = prior.execution_fingerprint
         executor = ThreadPoolExecutor(max_workers=max_workers)
+        verification_pool = (ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="research-verification")
+                             if self.candidate_wave_preparer is not None else None)
         pending = {}
+        wave_pending = set()
         timeline = {}
         cold_leads = {}
         attempted_packets = set()
@@ -422,8 +443,36 @@ class StageExecutor:
             return verify(spec, stage_input, frozen_candidate,
                           fingerprints.get(spec.stage_id, execution_fingerprint))
 
+        def verify_wave(batch):
+            supplied = [(spec, deepcopy(result.candidate), deepcopy(scoped_inputs.get(spec.stage_id, frozen_inputs)))
+                        for spec, _stage_input, result in batch]
+            wave_started = time.monotonic()
+            wave_id = digest([spec.stage_id for spec, _stage, _candidate in batch])
+            prepared = True
+            try:
+                self.candidate_wave_preparer(supplied)
+                if any(digest(candidate) != result.candidate_digest
+                       for (_spec, candidate, _inputs), (_original, _identity, result) in zip(supplied, batch)):
+                    raise ValueError("STAGE_CANDIDATE_PREPARER_MUTATED_CONTENT")
+            except StageExecutionCancelled:
+                raise
+            except Exception:
+                prepared = False
+            completed = []
+            for spec, stage_input, candidate in batch:
+                timeline.setdefault(spec.stage_id, {}).update(shared_wave_id=wave_id,
+                    shared_wave_verification_seconds=max(0, time.monotonic() - wave_started))
+                self._check_cancelled()
+                result = (verify(spec, stage_input, candidate.candidate,
+                    fingerprints.get(spec.stage_id, execution_fingerprint)) if prepared else replace(candidate,
+                        error_code="STAGE_WAVE_PREPARATION_FAILED",
+                        validation=StageValidation(False, state="needs_action", issues=("STAGE_WAVE_PREPARATION_FAILED",)),
+                        diagnostics={"candidate_available": True, "processing_phase": "wave_preparation"}))
+                completed.append((spec, result))
+            return completed
+
         try:
-            while remaining or pending or wave_candidates:
+            while remaining or pending or wave_candidates or wave_pending:
                 self._check_cancelled()
                 for spec in registry.stages:
                     if spec.stage_id not in remaining or any(key not in results for key in spec.depends_on):
@@ -431,6 +480,9 @@ class StageExecutor:
                     bad_dependencies = [key for key in spec.depends_on if not results[key].usable
                                         and key not in spec.optional_dependencies]
                     capabilities = set(scoped_inputs.get(spec.stage_id, frozen_inputs).get("capabilities", ()))
+                    if (ACCEPTED_CONCLUSIONS_INPUT in spec.input_contracts
+                            and any(results[key].usable for key in spec.depends_on)):
+                        capabilities.add("accepted_stage_findings")
                     missing_capabilities = list(spec.missing_capabilities(capabilities))
                     stage_input = expected(spec)
                     timeline.setdefault(spec.stage_id, {"depends_on": list(spec.depends_on),
@@ -469,8 +521,9 @@ class StageExecutor:
                         self.progress(spec.stage_id, "reused_verified" if reused.validation.passed else reused.validation.state)
                         continue
                     local_candidate = local_candidates.get(spec.stage_id)
+                    no_generation = local_only or spec.stage_id in local_stages
                     if (local_candidate is not None and local_candidate.has_candidate
-                            and (local_only or spec.stage_id not in invalid
+                            and (no_generation or spec.stage_id not in invalid
                                  and local_candidate.stage_identity == spec.identity
                                  and stage_generation_matches(spec, input_identities[spec.stage_id],
                                      local_candidate.execution_fingerprint, saved, results, local_candidate.input_digest,
@@ -497,7 +550,7 @@ class StageExecutor:
                         remaining.remove(spec.stage_id)
                         self.progress(spec.stage_id, migrated.validation.state)
                         continue
-                    if local_only:
+                    if no_generation and spec.handler_id not in self.local_handlers:
                         missing = StageResult(spec.stage_id, spec.identity, stage_input, {},
                             StageValidation(False, state="needs_action", issues=("STAGE_SAVED_CANDIDATE_UNAVAILABLE",)),
                             digest({}), "STAGE_SAVED_CANDIDATE_UNAVAILABLE", execution_fingerprint=
@@ -507,7 +560,7 @@ class StageExecutor:
                         remaining.remove(spec.stage_id)
                         self.progress(spec.stage_id, "needs_action")
                         continue
-                    if len(pending) >= max_workers:
+                    if len(pending) >= max_workers or (max_workers == 1 and (wave_candidates or wave_pending)):
                         continue
                     packet = self.dispatch_group(spec) if self.dispatch_group is not None else ""
                     # A necessary first task may establish the same packet's
@@ -548,42 +601,26 @@ class StageExecutor:
                     if packet and packet not in attempted_packets:
                         cold_leads[packet] = future
                     remaining.remove(spec.stage_id)
-                if not pending:
-                    if wave_candidates:
-                        batch = [wave_candidates[key] for key in sorted(wave_candidates)]
-                        wave_candidates.clear()
-                        supplied = [(spec, deepcopy(result.candidate), deepcopy(scoped_inputs.get(spec.stage_id, frozen_inputs)))
-                                    for spec, _stage_input, result in batch]
-                        prepared = True
-                        wave_started = time.monotonic()
-                        wave_id = digest([spec.stage_id for spec, _stage, _candidate in batch])
-                        try:
-                            self.candidate_wave_preparer(supplied)
-                            if any(digest(candidate) != result.candidate_digest
-                                   for (_spec, candidate, _inputs), (_original, _identity, result) in zip(supplied, batch)):
-                                raise ValueError("STAGE_CANDIDATE_PREPARER_MUTATED_CONTENT")
-                        except StageExecutionCancelled:
-                            raise
-                        except Exception:
-                            prepared = False
-                        for spec, stage_input, candidate in batch:
-                            timeline.setdefault(spec.stage_id, {}).update(shared_wave_id=wave_id,
-                                shared_wave_verification_seconds=max(0, time.monotonic() - wave_started))
+                if wave_candidates and len(wave_pending) < max_workers:
+                    # Verification must not occupy the graph coordinator.
+                    # All wires still share the route's ModelRequestScheduler.
+                    batch = [wave_candidates[key] for key in sorted(wave_candidates)]
+                    wave_candidates.clear()
+                    wave_pending.add(verification_pool.submit(verify_wave, batch))
+                if not pending and not wave_pending:
+                    if remaining:
+                        raise RuntimeError("STAGE_GRAPH_CANNOT_PROGRESS")
+                    break
+                finished, _ = wait(set(pending) | wave_pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    if future in wave_pending:
+                        wave_pending.remove(future)
+                        for spec, result in future.result():
                             self._check_cancelled()
-                            result = (verify(spec, stage_input, candidate.candidate,
-                                fingerprints.get(spec.stage_id, execution_fingerprint)) if prepared else replace(candidate,
-                                    error_code="STAGE_WAVE_PREPARATION_FAILED",
-                                    validation=StageValidation(False, state="needs_action", issues=("STAGE_WAVE_PREPARATION_FAILED",)),
-                                    diagnostics={"candidate_available": True, "processing_phase": "wave_preparation"}))
                             checkpoint(result)
                             results[spec.stage_id] = result
                             self.progress(spec.stage_id, result.validation.state)
                         continue
-                    if remaining:
-                        raise RuntimeError("STAGE_GRAPH_CANNOT_PROGRESS")
-                    break
-                finished, _ = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
-                for future in finished:
                     spec, stage_input = pending.pop(future)
                     for packet, lead in tuple(cold_leads.items()):
                         if lead is future:
@@ -603,7 +640,8 @@ class StageExecutor:
                         diagnostic = {"response_received": getattr(exc, "response_received", False) is True}
                         counting_mode = getattr(exc, "counting_mode", "")
                         if counting_mode in {"estimated_utf8_shape", "conservative_utf8_upper_bound", "provider_error_code", "provider_tokenizer",
-                                             "utf8_bytes_estimate", "observed_usage_calibrated_estimate"}:
+                                             "utf8_bytes_estimate", "observed_usage_calibrated_estimate",
+                                             "matched_tokenizer_with_estimated_envelope"}:
                             diagnostic["counting_mode"] = counting_mode
                             for field_name in ("required_bytes", "available_bytes"):
                                 value = getattr(exc, field_name, None)
@@ -643,4 +681,6 @@ class StageExecutor:
             # the background graph drains already-running handlers before its
             # caller publishes the terminal job state. This is not an RPC wait.
             executor.shutdown(wait=True, cancel_futures=True)
+            if verification_pool is not None:
+                verification_pool.shutdown(wait=True, cancel_futures=True)
         return {spec.stage_id: results[spec.stage_id] for spec in registry.stages if spec.stage_id in results}

@@ -130,6 +130,18 @@ describe("NewResearch configured models", () => {
     expect(getResearchBudgetPreview).not.toHaveBeenCalled();
   });
 
+  it.each(["zh-CN", "en", "zh-Hant"] as const)("keeps the market selector and official disclosure action available in %s", (language) => {
+    const copy = COPY[language];
+    render(<NewResearchView bootstrap={{ ...bootstrap, preferences: { ...bootstrap.preferences, ui_language: language } }}
+      copy={copy} onOpenModelCenter={vi.fn()} onSavePreferences={vi.fn().mockResolvedValue(bootstrap.preferences)} onStart={vi.fn()} />);
+
+    const marketSelect = screen.getByRole("combobox", { name: copy.market });
+    const marketRow = marketSelect.closest(".market-source-row");
+    expect(marketRow).not.toBeNull();
+    expect(within(marketRow as HTMLElement).getByRole("option", { name: copy.hkMarket, selected: true })).toBeInTheDocument();
+    expect(within(marketRow as HTMLElement).getByRole("button", { name: copy.officialDisclosure })).toBeVisible();
+  });
+
   it("allows explicit caps beyond the former limits and disables exact cost caps without a quote", async () => {
     const onStart = vi.fn().mockResolvedValue(undefined);
     render(<NewResearchView bootstrap={bootstrap} copy={COPY.en} onOpenModelCenter={vi.fn()} onSavePreferences={vi.fn().mockResolvedValue(bootstrap.preferences)} onStart={onStart} />);

@@ -22,6 +22,9 @@ from .responses import ModelResponse, RESPONSE_SCHEMA, MAX_RESPONSE_BYTES, respo
 from .manual_attempts import SCHEMA_STATEMENTS as MANUAL_SCHEMA, prepare_grant, consume_grant
 from .assertion_cache import SCHEMA_STATEMENTS as ASSERTION_SCHEMA
 from .call_budget import SCHEMA_STATEMENTS as CALL_BUDGET_SCHEMA
+from .retry_intents import SCHEMA_STATEMENTS as RETRY_SCHEMA, prepare_intent, bind_intent
+from .received_candidates import (SCHEMA_STATEMENTS as RECEIVED_SCHEMA, REFERENCE_SCHEMA,
+    capture_to, capture_value, process_received)
 from .model_format import (
     ModelFormatRecovery, check_unknown_format_submission, proven_format_rejection,
     proven_rate_rejection, rejection_retry_after,
@@ -61,7 +64,7 @@ SCHEMA_STATEMENTS = (
         source_request_id TEXT NOT NULL, input_digest TEXT NOT NULL,
         PRIMARY KEY(run_id,stage_id,generation,source_request_id),
         FOREIGN KEY(run_id) REFERENCES research_runs(run_id) ON DELETE CASCADE)""",
-) + MANUAL_SCHEMA + ASSERTION_SCHEMA + CALL_BUDGET_SCHEMA
+) + MANUAL_SCHEMA + ASSERTION_SCHEMA + CALL_BUDGET_SCHEMA + RETRY_SCHEMA + RECEIVED_SCHEMA
 
 
 class ModelRequestJournal:
@@ -84,6 +87,7 @@ class ModelRequestJournal:
         self.recovery_sleeper = recovery_sleeper
         self.manual_authorization_id = manual_authorization_id
         self.budget_only = False
+        self.compact_official = False
         self._local = threading.local()
         self._stage_configurations: dict[str, str] = {}
         self.candidate_read_issues: list[dict[str, str]] = []
@@ -97,11 +101,14 @@ class ModelRequestJournal:
     def prepare(self, registry, material_digest: str, invalidated: tuple[str, ...] = (), *,
                 stage_configurations: dict[str, str] | None = None,
                 local_only: bool = False, stage_material_digests: dict[str, str] | None = None,
-                planned_input_tokens: int | None = None, planned_requests=None) -> dict[str, int]:
+                planned_input_tokens: int | None = None, planned_requests=None,
+                retained_stage_ids: tuple[str, ...] = ()) -> dict[str, int]:
         """Freeze graph generations before submitting any external request."""
         configurations = dict(stage_configurations or {})
         material_digests = dict(stage_material_digests or {})
-        if (set(configurations) - {spec.stage_id for spec in registry.stages}
+        retained = frozenset(retained_stage_ids)
+        if (retained - {spec.stage_id for spec in registry.stages}
+                or set(configurations) - {spec.stage_id for spec in registry.stages}
                 or set(material_digests) - {spec.stage_id for spec in registry.stages}
                 or any(not isinstance(value, str) or not value for value in (*configurations.values(), *material_digests.values()))):
             raise ValueError("MODEL_STAGE_CONFIGURATION_INVALID")
@@ -112,10 +119,11 @@ class ModelRequestJournal:
             db.execute("BEGIN IMMEDIATE")
             from .call_budget import prepare_plan
             prepare_plan(db, self.run_id, [spec.stage_id for spec in registry.stages], planned_input_tokens,
-                         request_plan=planned_requests, envelope=self.run_envelope)
+                         request_plan=planned_requests, envelope=self.run_envelope, compact=self.compact_official)
             from .call_budget import plan_status
             frozen_plan = plan_status(db, self.run_id)
-            self.adaptive_resume = bool(self.budget_only and (frozen_plan or {}).get("policy") == "adaptive")
+            self.adaptive_resume = bool(self.budget_only and not self.compact_official
+                                        and (frozen_plan or {}).get("policy") == "adaptive")
             limits = (frozen_plan or {}).get("user_envelope")
             self._automatic_deadline = None
             self._automatic_limit_seconds = None
@@ -126,11 +134,11 @@ class ModelRequestJournal:
             # The service preflight is advisory: another worker can acquire a
             # wire lease between that read and this transaction. Local reuse
             # must never invalidate the head of a still-running paid request.
-            if local_only and db.execute("""SELECT 1 FROM model_request_journal
+            if (local_only or retained) and db.execute("""SELECT 1 FROM model_request_journal
                 WHERE run_id=? AND state IN ('running','received') AND lease_until>? LIMIT 1""",
                 (self.run_id, self.clock())).fetchone():
                 raise ProviderError("A model request is still active", code="MODEL_REQUEST_IN_PROGRESS")
-            if local_only and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_actions'").fetchone():
+            if (local_only or retained) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_actions'").fetchone():
                 if db.execute("""SELECT 1 FROM recovery_actions a
                     JOIN recovery_incidents i ON i.incident_id=a.incident_id
                     WHERE i.run_id=? AND a.state='running' AND a.external_intent=1
@@ -142,6 +150,9 @@ class ModelRequestJournal:
                                    "configuration": configurations.get(spec.stage_id, self.configuration_fingerprint)})
                 prior = db.execute("SELECT * FROM model_stage_request_heads WHERE run_id=? AND stage_id=?",
                                    (self.run_id, spec.stage_id)).fetchone()
+                if prior and spec.stage_id in retained:
+                    generations[spec.stage_id] = int(prior["generation"])
+                    continue  # Local proof reconstruction cannot reopen a wire generation.
                 if self.budget_only and (not prior or prior["identity_digest"] != identity or spec.stage_id in invalid):
                     raise ProviderError("Budget approval does not authorize changed inputs", code="MODEL_BUDGET_RESUME_INPUT_CHANGED")
                 generation = int(prior["generation"]) if prior else 1
@@ -151,6 +162,8 @@ class ModelRequestJournal:
                     generation = prepare_grant(db, self.manual_authorization_id, self.run_id,
                         spec.stage_id, prior, self.configuration_fingerprint,
                         stage_material, generation, self.clock())
+                    generation = prepare_intent(db, self.manual_authorization_id, self.run_id,
+                        spec.stage_id, prior, self.configuration_fingerprint, stage_material, generation)
                 db.execute("""INSERT INTO model_stage_request_heads VALUES(?,?,?,?)
                     ON CONFLICT(run_id,stage_id) DO UPDATE SET generation=excluded.generation,
                     identity_digest=excluded.identity_digest""", (self.run_id, spec.stage_id, generation, identity))
@@ -171,6 +184,37 @@ class ModelRequestJournal:
 
     def transport_context(self):
         return getattr(self._local, "transport", None)
+
+    @property
+    def automatic_deadline(self):
+        return self._automatic_deadline
+
+    def observe_wire_activity(self, context, event):
+        self.store.model_activity.update(context, event)
+        header = "http_status" in event
+        progress = event["state"] in {"content", "reasoning"} and event.get("bytes", 0) > 0
+        now = time.monotonic()
+        elapsed = max(0, now - getattr(self._local, "wire_started", now))
+        persist_progress = progress and now - getattr(self._local, "last_wire_progress_write", -math.inf) >= 5
+        if not header and not persist_progress:
+            return
+        with self.store.connect() as db:
+            # Own the lease only while the same physical attempt is active.
+            db.execute("""UPDATE model_request_journal SET lease_until=?
+                WHERE request_id=? AND owner_id=? AND state='running'""",
+                (self.clock() + max(1, self.timeout_seconds) + 15, context["request_id"], context["attempt_id"]))
+            if header:
+                db.execute("""UPDATE model_wire_diagnostics SET diagnostics_json=json_set(
+                    diagnostics_json, '$.http_status', ?, '$.provider_request_id', ?)
+                    WHERE request_id=? AND attempt_id=?""",
+                    (event["http_status"], event.get("provider_request_id"), context["request_id"], context["attempt_id"]))
+            if persist_progress:
+                db.execute("""UPDATE model_wire_diagnostics SET diagnostics_json=json_set(
+                    diagnostics_json, '$.last_substantive_activity_seconds', ?)
+                    WHERE request_id=? AND attempt_id=?""",
+                    (elapsed, context["request_id"], context["attempt_id"]))
+        if persist_progress:
+            self._local.last_wire_progress_write = now
 
     def ensure_automatic_time_available(self):
         if self._automatic_deadline is not None and time.monotonic() >= self._automatic_deadline:
@@ -213,43 +257,28 @@ class ModelRequestJournal:
             db.execute("UPDATE model_wire_diagnostics SET diagnostics_json=? WHERE request_id=? AND attempt_id=?",
                 (json.dumps(raw, allow_nan=False), row["request_id"], row["attempt_id"]))
 
-    def record_wire_diagnostics(self, system_prompt, user_prompt, *, provider, purpose, target_paths=()):
+    def record_wire_diagnostics(self, system_prompt, user_prompt, *, provider, purpose, target_paths=(), json_mode=True):
         """Safe physical-attempt accounting; no prompt, key or reasoning body."""
         context = self.transport_context()
         if context is None:
             return
+        from .compiled_prompt import inspect_prompt
+        user_prompt = inspect_prompt(user_prompt)
         sizes = {"system": len(system_prompt.encode("utf-8")), "user": len(user_prompt.encode("utf-8"))}
         components = {}
         prefix_metadata = {}
-        try:
-            raw = json.loads(user_prompt)
-            if isinstance(raw, dict):
-                for key in ("material_registry", "research_context", "prior_artifacts", "claim_contract",
-                            "task_instructions", "assigned_research_obligations", "assertions", "material", "common_core", "source_package", "late_evidence"):
-                    if key in raw:
-                        components[key] = len(json.dumps(raw[key], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                # Stable byte/message boundaries, never prompts or raw source.
-                prefix_keys = [key for key in raw if key not in {"agent", "task_instructions", "prior_artifacts",
-                    "assigned_research_obligations", "agent_role", "output_schema", "late_evidence", "reading_assignment"}]
-                frozen = json.dumps({key: raw[key] for key in prefix_keys}, ensure_ascii=False, separators=(",", ":"))
-                tail = json.dumps({key: raw[key] for key in raw if key not in prefix_keys}, ensure_ascii=False, separators=(",", ":"))
-                prefix_metadata = {"common_prefix_digest": digest(system_prompt), "source_package_digest": digest(frozen),
-                    "task_tail_digest": digest(tail), "source_package_bytes": len(frozen.encode()),
-                    "task_tail_bytes": len(tail.encode()), "message_boundary_version": "system-user-v1"}
-                # The actual byte prefix ends at the top-level task boundary,
-                # not at a reconstructed/sorted approximation of that JSON.
-                boundary = user_prompt.find(',"agent":')
-                if boundary >= 0:
-                    prefix_metadata["wire_prefix_digest"] = digest(user_prompt[:boundary])
-                    prefix_metadata["wire_prefix_bytes"] = len(user_prompt[:boundary].encode())
-        except (ValueError, TypeError):
-            pass
+        receipt = user_prompt.receipt
+        components = {name: end - start for name, start, end, _hash in receipt["fields"]}
+        prefix_metadata = {"common_prefix_digest": digest(system_prompt),
+            "wire_prefix_digest": receipt["prefix_sha256"], "wire_prefix_bytes": receipt["prefix_end"],
+            "message_boundary_version": receipt["schema"], "component_boundary_basis": receipt["basis"],
+            "compiled_user_sha256": receipt["user_sha256"]}
         total = sum(sizes.values())
         config = getattr(provider, "config", None)
         from .model import provider_context_capability
         capability = provider_context_capability(provider)
-        from .input_budget import input_measurement
-        measured = input_measurement(provider, system_prompt, user_prompt)
+        from .input_budget import assess_request_input
+        measured = assess_request_input(provider, capability, system_prompt, user_prompt, json_mode=json_mode)
         diagnostic = {"schema": "model-wire-diagnostics-v1", "generation": context["generation"],
             "parent_request_id": context["request_id"].partition(":repair:")[0],
             "target_paths": list(target_paths),
@@ -271,7 +300,11 @@ class ModelRequestJournal:
             "wire_state": "send_intent_recorded", "usage": None, **prefix_metadata}
         from .request_diagnostics import message_accounting, capacity_accounting
         diagnostic["final_message_ledger"] = message_accounting(system_prompt, user_prompt, measured)
-        diagnostic["capacity"] = capacity_accounting(provider, capability)
+        diagnostic["capacity"] = {**capacity_accounting(provider, capability), **{
+            key: measured.get(key) for key in ("estimated_token_range", "request_body_bytes",
+                "request_body_limit_bytes", "context_window_tokens", "available_input_tokens",
+                "output_reserve_tokens", "decision")}}
+        diagnostic["largest_message_component"] = max(components.items(), key=lambda pair: pair[1], default=None)
         diagnostic["prefix_comparison"] = self._prefix_observations.observe(
             getattr(config, "public_id", self.configuration_fingerprint), system_prompt, user_prompt)
         # Look up the frozen forecast separately: an actual request is not the
@@ -286,39 +319,16 @@ class ModelRequestJournal:
                 job = db.execute("SELECT job_id FROM research_jobs WHERE run_id=? ORDER BY created_at DESC LIMIT 1", (self.run_id,)).fetchone()
                 diagnostic["job_id"] = job[0] if job else None
         self._local.wire_started = time.monotonic()
+        self._local.last_wire_progress_write = -math.inf
         self._local.pending_work = {"purpose": purpose, "input_estimate": measured["tokens"],
             "output_limit": capability.reserved_output_tokens}
         # Host-computed semantic work, independent of transport attempt IDs
         # and prompt wording. No source text enters the work-item ledger.
-        try:
-            semantic, _ = json.JSONDecoder().raw_decode(user_prompt[user_prompt.index("{"):])
-        except (ValueError, TypeError):
-            semantic = {}
-        if not isinstance(semantic, dict):
-            semantic = {}
-        targets = list(target_paths) or semantic.get("target_fields") or (semantic.get("sectional_delivery") or {}).get("sections") or [
-            item.get("assertion_id") for item in semantic.get("assertions", ()) if isinstance(item, dict)]
-        material = {key: semantic[key] for key in ("research_context", "material_registry", "common_core",
-            "source_package", "late_evidence", "sources", "repair_material", "material") if key in semantic}
-        reading = semantic.get("reading_assignment")
-        current_state = reading.get("current_research_state") if isinstance(reading, dict) else None
-        if current_state is not None:
-            material["current_research_state"] = current_state
-        claims = [{"path": item.get("path"), "original_claim": item.get("original_claim")}
-            for item in semantic.get("targets", ()) if isinstance(item, dict) and "original_claim" in item]
-        def content_only(value):
-            if isinstance(value, dict):
-                return {key: content_only(child) for key, child in value.items()
-                    if not key.startswith("_") and key not in {"created_at", "updated_at", "attempt_id"}}
-            if isinstance(value, list):
-                return [content_only(child) for child in value]
-            return value
-        work = {"obligation": digest(semantic.get("assigned_research_obligations", purpose)),
-            "targets": targets or [context["stage_id"]],
-            "source_version": digest(material) if material else digest(user_prompt),
-            "completed_digest": digest(content_only(claims or semantic.get("prior_artifacts", {}))),
-            "strategy": "source-bound:" + purpose + ":" + digest({key: semantic.get(key) for key in
-                ("agent", "agent_role", "task_instructions", "output_schema", "claim_contract")})}
+        descriptor = user_prompt.work_descriptor
+        work = {"obligation": descriptor["obligation"] or digest(purpose),
+            "targets": list(target_paths) or list(descriptor["targets"]) or [context["stage_id"]],
+            "source_version": descriptor["source_version"], "completed_digest": descriptor["completed_digest"],
+            "strategy": "source-bound:" + purpose + ":" + descriptor["strategy_digest"]}
         # A user-selected model/corrected physical capacity is genuine new
         # work. Generation IDs and elapsed time are deliberately NOT included.
         # Without this binding the adaptive no-progress guard suppresses an
@@ -327,10 +337,6 @@ class ModelRequestJournal:
         work["capacity_revision"] = digest({"context": getattr(provider, "context_window_tokens", None),
             "physical_bytes": capability.explicit_max_input_bytes,
             "output_reserve": capability.reserved_output_tokens})
-        if self.manual_authorization_id:
-            # Only the existing explicit retry grant can authorize repeating
-            # unchanged semantic work. A timestamp/attempt ID cannot do so.
-            work["strategy"] += ":manual:" + self.manual_authorization_id
         try:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -359,6 +365,7 @@ class ModelRequestJournal:
         if context is None:
             return
         metadata = response.receipt.get("metadata", {}) if isinstance(response, ModelResponse) else {}
+        gateway_receipt = response.receipt.get("extensions", {}).get("wire_message_receipt") if isinstance(response, ModelResponse) else None
         with self.store.connect() as db:
             row = db.execute("SELECT diagnostics_json,created_at FROM model_wire_diagnostics WHERE request_id=? AND attempt_id=?",
                              (context["request_id"], context["attempt_id"])).fetchone()
@@ -367,7 +374,8 @@ class ModelRequestJournal:
             diagnostic = json.loads(row["diagnostics_json"])
             diagnostic["scheduler_dispatch"] = getattr(self._local, "scheduler_dispatch", None)
             code = getattr(error, "code", "")
-            status = getattr(error, "http_status", None) if error is not None else metadata.get("http_status")
+            status = ((getattr(error, "http_status", None) if error is not None else metadata.get("http_status"))
+                      or diagnostic.get("http_status"))
             elapsed = max(0, time.monotonic() - getattr(self._local, "wire_started", time.monotonic()))
             observation = next((item for item in self.store.model_activity.snapshot(self.run_id)
                 if item["request_id"] == context["request_id"] and item["attempt_id"] == context["attempt_id"]), {})
@@ -376,6 +384,9 @@ class ModelRequestJournal:
             for name in ("first_response_seconds", "first_content_seconds"):
                 offset = observation.get(name)
                 diagnostic[name] = max(0, offset - queue - material) if type(offset) in (int, float) else None
+            idle = observation.get("idle_seconds")
+            if type(idle) in (int, float) and (observation.get("content_bytes") or observation.get("reasoning_bytes")):
+                diagnostic["last_substantive_activity_seconds"] = max(0, elapsed - idle)
             diagnostic.update({"elapsed_seconds": elapsed, "last_response_seconds": elapsed if response is not None else None,
                 "finished_at_epoch": self.clock(),
                 "wire_state": "response_received" if error is None else
@@ -384,6 +395,14 @@ class ModelRequestJournal:
                 or code in {"MODEL_CONTEXT_CAPACITY", "MODEL_REQUEST_BODY_TOO_LARGE", "MODEL_CALL_CANCELLED_BEFORE_SEND"}
                 else "local_processing_failed" if getattr(error, "response_received", False) else "remote_unknown",
                 "error_code": code if isinstance(code, str) and re.fullmatch(r"MODEL_[A-Z0-9_]{1,80}", code) else "",
+                "termination_layer": {
+                    "MODEL_FIRST_RESPONSE_TIMEOUT": "first_response",
+                    "MODEL_STREAM_IDLE_TIMEOUT": "stream_idle",
+                    "MODEL_TOTAL_DEADLINE": "user_total_deadline",
+                    "MODEL_CANCELLED": "user_cancel",
+                    "MODEL_CALL_CANCELLED": "user_cancel",
+                    "MODEL_STREAM_INTERRUPTED": "stream_transport",
+                }.get(code),
                 "http_status": status if type(status) is int else None,
                 "usage": {key: metadata.get(key) if type(metadata.get(key)) is int and metadata[key] >= 0 else None
                     for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens",
@@ -391,6 +410,10 @@ class ModelRequestJournal:
             actual_input = diagnostic["usage"]["input_tokens"]
             budget = metadata.get("output_budget_tokens")
             diagnostic["applied_output_budget_tokens"] = budget if type(budget) is int and budget > 0 else None
+            if isinstance(gateway_receipt, dict) and gateway_receipt.get("schema") == "gateway-wire-boundaries-342-v1":
+                diagnostic["gateway_wire_receipt"] = gateway_receipt
+            ceiling = metadata.get("output_budget_hard_limit_tokens")
+            diagnostic["output_budget_hard_limit_tokens"] = ceiling if type(ceiling) is int and ceiling > 0 else None
             cached = diagnostic["usage"]["cache_read_input_tokens"]
             actual = diagnostic["usage"]["input_tokens"]
             valid_cache = type(cached) is int and type(actual) is int and 0 <= cached <= actual
@@ -401,14 +424,20 @@ class ModelRequestJournal:
             diagnostic["error_origin"] = ("provider_context_rejection" if code == "MODEL_CONTEXT_CAPACITY" and status in {400, 422}
                 else "request_body_size" if code == "MODEL_REQUEST_BODY_TOO_LARGE" or status == 413
                 else "authentication" if status in {401, 403} else "rate_limit" if status == 429
+                else "provider_rejection" if status in {400, 404, 415, 422}
                 else "output_exhausted" if metadata.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"}
                 else "provider_error_code" if code == "MODEL_CONTEXT_CAPACITY" else "transport_or_local" if error else None)
             if actual_input:
                 diagnostic["observed_bytes_per_input_token"] = diagnostic["input_bytes"] / actual_input
             for key in ("model_id", "configured_model_id", "provider_id", "endpoint_host", "finish_reason",
-                        "output_budget_wire_field", "output_budget_semantics", "usage_source", "usage_contract", "transport_observation", "provider_request_id"):
+                        "output_budget_wire_field", "output_budget_semantics", "usage_source", "usage_contract",
+                        "thinking_requested", "thinking_sent",
+                        "usage_conflict", "transport_observation", "provider_request_id"):
                 if isinstance(metadata.get(key), str):
                     diagnostic[key] = metadata[key][:256]
+            remote_id = getattr(error, "provider_request_id", None)
+            if isinstance(remote_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", remote_id):
+                diagnostic["provider_request_id"] = remote_id
             diagnostic["reasoning_in_output"] = metadata.get("reasoning_in_output") if type(metadata.get("reasoning_in_output")) is bool else None
             db.execute("UPDATE model_wire_diagnostics SET diagnostics_json=? WHERE request_id=? AND attempt_id=?",
                        (json.dumps(diagnostic, ensure_ascii=False, sort_keys=True, allow_nan=False),
@@ -437,9 +466,14 @@ class ModelRequestJournal:
                         provider_id=item.get("provider_id"), model_id=item.get("model_id"),
                         endpoint_host=item.get("endpoint_host"))
                 observe_output = getattr(provider, "observe_output_usage", None)
-                if callable(observe_output):
+                if callable(observe_output) and not item.get("usage_conflict"):
                     observe_output(output_tokens=usage.get("output_tokens"), reasoning_tokens=usage.get("reasoning_tokens"),
-                        reasoning_in_output=item.get("reasoning_in_output"))
+                        reasoning_in_output=item.get("reasoning_in_output"), answer_tokens=usage.get("answer_tokens"))
+                observe_termination = getattr(provider, "observe_output_termination", None)
+                if callable(observe_termination):
+                    observe_termination(finish_reason=item.get("finish_reason"),
+                        applied_budget=item.get("applied_output_budget_tokens"),
+                        hard_limit=item.get("output_budget_hard_limit_tokens"))
         except Exception:
             # Old/absent observations only remove an optimization, not results.
             return
@@ -515,7 +549,7 @@ class ModelRequestJournal:
                 AND state IN ('candidate','late_candidate') AND response_received=1 ORDER BY updated_at DESC""",
                 (self.run_id, stage_id, request.input_digest, configuration)).fetchall()
             for row in rows:
-                if row["state"] == "late_candidate" and not self._recover_received(db, row):
+                if not self._recover_received(db, row):
                     continue
                 return deepcopy(self._read_candidate(row))
         return None
@@ -531,13 +565,30 @@ class ModelRequestJournal:
                           (self.run_id, row["stage_id"])).fetchone()
         if (not head or int(head["generation"]) != int(row["generation"])
                 or self.cancel_check() or self._persisted_cancelled(db)
-                or not row["response_received"] or not row["candidate_json"]):
+                or not row["response_received"]):
             return False
-        self._read_candidate(row)
+        if row["state"] not in {"late_candidate", "local_processing_failed", "running"}:
+            return row["state"] == "candidate"
+        if row["state"] == "running" and row["lease_until"] > self.clock():
+            return False
+        # Both explicit execute and graph-level local recovery cross this same
+        # seam. Processing and the state promotion commit together; reading a
+        # usable body must not leave a permanent local-failure wire override.
+        if db.execute("SELECT 1 FROM model_received_candidates WHERE request_id=?", (row["request_id"],)).fetchone():
+            record, receipt = self._process_received_candidate(row)
+            reference = self._received_reference(db, row["request_id"])
+            encoded, checksum, schema = candidate_json(reference), digest(reference), REFERENCE_SCHEMA
+            receipt_json = candidate_json(receipt)
+        else:
+            self._read_candidate(row)  # legacy immutable body integrity check
+            encoded, checksum, schema = row["candidate_json"], row["candidate_digest"], row["candidate_schema"]
+            receipt_json = row["receipt_json"]
         recovered = db.execute("""UPDATE model_request_journal SET state='candidate',owner_id=?,
-            lease_until=?,updated_at=?,diagnostic_code='MODEL_LATE_CANDIDATE_LOCAL_RECOVERED'
-            WHERE request_id=? AND owner_id=? AND state='late_candidate' AND candidate_digest=?""",
-            (uuid.uuid4().hex, self.clock() + 15, self.clock(), row["request_id"], row["owner_id"], row["candidate_digest"]))
+            lease_until=?,updated_at=?,diagnostic_code='MODEL_LATE_CANDIDATE_LOCAL_RECOVERED',
+            candidate_json=?,candidate_digest=?,candidate_schema=?,receipt_json=?
+            WHERE request_id=? AND owner_id=? AND state=?""",
+            (uuid.uuid4().hex, self.clock() + 15, self.clock(), encoded, checksum, schema, receipt_json,
+             row["request_id"], row["owner_id"], row["state"]))
         return recovered.rowcount == 1
 
     def stage_configuration(self, stage_id: str) -> str:
@@ -555,22 +606,25 @@ class ModelRequestJournal:
             rows = db.execute("""SELECT j.* FROM model_request_journal j
                 JOIN model_stage_request_heads h ON h.run_id=j.run_id AND h.stage_id=j.stage_id
                 AND h.generation=j.generation WHERE j.run_id=? AND j.purpose='generation'
-                AND j.state IN ('candidate','late_candidate') AND j.response_received=1 ORDER BY j.updated_at DESC""", (self.run_id,)).fetchall()
+                AND (j.state IN ('candidate','late_candidate','local_processing_failed') OR
+                    j.state='running' AND j.lease_until<=?) AND j.response_received=1 ORDER BY j.updated_at DESC""",
+                (self.run_id, self.clock())).fetchall()
             candidates = {}
             for row in rows:
                 if row["stage_id"] in candidates:
                     continue
                 try:
-                    if row["state"] == "late_candidate" and not self._recover_received(db, row):
+                    if not self._recover_received(db, row):
                         continue
                     candidates[row["stage_id"]] = {"candidate": deepcopy(self._read_candidate(row)),
                         "input_digest": row["input_digest"], "configuration_fingerprint": row["configuration_fingerprint"]}
                 except (ValueError, TypeError, ProviderError) as exc:
                     # Corruption is isolated to this stage, including adoption;
                     # do not substitute an older response for the same head.
-                    if isinstance(exc, ProviderError) and exc.code != "MODEL_REQUEST_CANDIDATE_CORRUPT":
+                    if isinstance(exc, ProviderError) and exc.code not in {
+                            "MODEL_REQUEST_CANDIDATE_CORRUPT", "MODEL_RECEIVED_BODY_MISSING"}:
                         raise
-                    self.candidate_read_issues.append({"code": "MODEL_REQUEST_CANDIDATE_CORRUPT",
+                    self.candidate_read_issues.append({"code": getattr(exc, "code", "MODEL_REQUEST_CANDIDATE_CORRUPT"),
                         "stage_id": row["stage_id"], "path": "model_request_journal." + row["request_id"] + ".candidate"})
                     candidates[row["stage_id"]] = None
         return {key: value for key, value in candidates.items() if value is not None}
@@ -596,6 +650,11 @@ class ModelRequestJournal:
                 and (self.adaptive_resume or db.execute("SELECT 1 FROM model_budget_gaps WHERE run_id=? AND request_id=? AND state='approved'",
                     (self.run_id, request_id)).fetchone()))
             if saved and not budget_resume:
+                if (saved["state"] == "local_processing_failed" or
+                        saved["state"] == "running" and saved["lease_until"] <= now and saved["response_received"]) and db.execute(
+                        "SELECT 1 FROM model_received_candidates WHERE request_id=?", (request_id,)).fetchone():
+                    if self._recover_received(db, saved):
+                        return deepcopy(self._read_candidate(saved))
                 if saved["state"] == "candidate" or saved["state"] == "late_candidate" and self._recover_received(db, saved):
                     candidate = self._read_candidate(saved)
                     return deepcopy(candidate)
@@ -623,6 +682,10 @@ class ModelRequestJournal:
                     "generation", "material_coverage", "section_delivery"} else "",
                 self.run_id, stage_id, generation, self.configuration_fingerprint,
                 request.input_digest, request_id, now)
+            retry_bound = False
+            if getattr(request, "purpose", "generation") == "generation":
+                retry_bound = bind_intent(db, self.manual_authorization_id, self.run_id, stage_id,
+                    generation, self.configuration_fingerprint, request_id)
             self.check_unknown_submission(db, stage_id, request.input_digest, now,
                                           excluded_requests=supersedes_requests)
             check_unknown_format_submission(self.store, self.run_id, stage_id, request.input_digest, now,
@@ -641,6 +704,18 @@ class ModelRequestJournal:
                     db.execute("INSERT OR IGNORE INTO model_result_reuse VALUES(?,?,?,?,?)",
                         (self.run_id, stage_id, generation, prior["request_id"], request.input_digest))
                     return candidate
+                rejected = db.execute("""SELECT journal.diagnostic_code,
+                        json_extract(wire.diagnostics_json, '$.http_status') AS http_status
+                    FROM model_request_journal journal JOIN model_wire_diagnostics wire
+                      ON wire.request_id=journal.request_id AND wire.attempt_id=journal.owner_id
+                    WHERE journal.run_id=? AND journal.stage_id=? AND journal.input_digest=?
+                      AND journal.configuration_fingerprint=? AND journal.state='rejected'
+                      AND json_extract(wire.diagnostics_json, '$.http_status') IN (400,413,422)
+                    ORDER BY journal.updated_at DESC LIMIT 1""",
+                    (self.run_id, stage_id, request.input_digest, configuration)).fetchone()
+                if rejected:
+                    raise ProviderError("The provider rejected this request; change its material or explicitly retry.",
+                        code=rejected["diagnostic_code"], http_status=rejected["http_status"])
             if budget_resume:
                 # No wire was sent. Keep the original denial in the gap audit;
                 # continue the same logical identity, not a new generation.
@@ -657,15 +732,45 @@ class ModelRequestJournal:
                         configuration, "running", owner,
                         now + max(1, self.timeout_seconds) + 15, None, None, "", now, now,
                         getattr(request, "purpose", "generation")))
-            if supersedes_requests or supersedes_repairs:
+            if supersedes_requests or supersedes_repairs or retry_bound:
                 db.execute("UPDATE model_request_journal SET authorization_id=?,supersedes_json=? WHERE request_id=?",
                     (self.manual_authorization_id, candidate_json({"requests": supersedes_requests,
                        "repairs": supersedes_repairs}), request_id))
         # The transaction above is committed before the potentially paid call.
+        captured = False
+        def receive(record):
+            nonlocal captured
+            if captured:
+                return
+            try:
+                encoded = candidate_document_json(record, max_bytes=MAX_RESPONSE_BYTES)
+                checksum = digest(record)
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    # Store once. Derived records below point at this body;
+                    # they do not copy it into each processing checkpoint.
+                    saved_intent = db.execute("SELECT state FROM model_request_journal WHERE request_id=? AND owner_id=?",
+                        (request_id, owner)).fetchone()
+                    if saved_intent is None or saved_intent["state"] != "running":
+                        raise ProviderError("Request owner changed", code="MODEL_REQUEST_GENERATION_STALE")
+                    encoded = self._store_record(db, request_id, encoded, checksum, received=True)
+                    db.execute("INSERT INTO model_received_candidates VALUES(?,?,?,?,?)", (request_id,
+                        encoded, checksum, candidate_document_json(list(getattr(request, "reference_bindings", ()))), self.clock()))
+                    db.execute("""UPDATE model_request_journal SET response_received=1,receipt_json=?,updated_at=?
+                        WHERE request_id=? AND owner_id=?""",
+                        (candidate_json(record["receipt"]), self.clock(), request_id, owner))
+                captured = True
+            except Exception as exc:
+                raise ProviderError("Received response body could not be saved", code="MODEL_RESPONSE_BODY_NOT_SAVED",
+                    response_received=True, processing_phase="candidate_storage") from exc
         try:
-            with self.transport_binding(request_id, scope, owner):
+            with self.transport_binding(request_id, scope, owner), capture_to(receive):
                 result = invoke()
         except BaseException as exc:
+            if captured:
+                code = self._record_local_failure(request_id, owner, exc)
+                raise ProviderError("Saved response needs local processing", code=code,
+                    response_received=True, processing_phase="local_processing") from exc
             if getattr(exc, "response_received", False):
                 self._record_local_failure(request_id, owner, exc, getattr(exc, "safe_receipt", None))
                 raise
@@ -701,17 +806,15 @@ class ModelRequestJournal:
             "schema": RESPONSE_SCHEMA, "response_received": True}
         trace_id = uuid.uuid4().hex
         try:
-            receipt_encoded = candidate_json(receipt)
+            if not captured:
+                receive(capture_value(result))
             with self.store.connect() as db:
-                db.execute("""UPDATE model_request_journal SET response_received=1,
-                    receipt_json=?,diagnostic_trace_id=?,updated_at=?
-                    WHERE request_id=? AND owner_id=? AND state='running'""",
-                    (receipt_encoded, trace_id, self.clock(), request_id, owner))
-            record, receipt = response_record(result)
-            from .reference_aliases import bind_response_record
-            record, receipt = bind_response_record(record, receipt, getattr(request, "reference_bindings", ()), request.input_digest)
-            encoded = candidate_document_json(record, max_bytes=MAX_RESPONSE_BYTES)
-            candidate_digest = digest(record)
+                saved = db.execute("SELECT * FROM model_request_journal WHERE request_id=?", (request_id,)).fetchone()
+            record, receipt = self._process_received_candidate(saved)
+            candidate_document_json(record, max_bytes=MAX_RESPONSE_BYTES)
+            with self.store.connect() as db:
+                reference = self._received_reference(db, request_id)
+            encoded, candidate_digest = candidate_json(reference), digest(reference)
         except Exception as exc:
             code = self._record_local_failure(request_id, owner, exc, receipt, trace_id)
             raise ProviderError("Received model response needs local processing recovery",
@@ -727,17 +830,20 @@ class ModelRequestJournal:
             intent = db.execute("SELECT state,lease_until FROM model_request_journal WHERE request_id=? AND owner_id=?",
                                 (request_id, owner)).fetchone()
             expired = intent is not None and intent["lease_until"] <= self.clock()
+            # The lease decides whether an interrupted sender is *unknown*,
+            # not whether an actual response from the unchanged owner is bad.
+            # No lease stealing or new wire is authorized by this adoption.
             active = (current and int(current["generation"]) == generation and not cancelled
-                      and intent is not None and intent["state"] == "running" and not expired)
+                      and intent is not None and intent["state"] == "running")
             # A replaced owner may not modify chunks belonging to an already
             # settled response, even if its late UPDATE would affect zero rows.
             if intent is not None and intent["state"] == "running":
-                encoded = self._store_record(db, request_id, encoded, candidate_digest)
                 updated = db.execute("""UPDATE model_request_journal SET state=?,candidate_json=?,candidate_digest=?,updated_at=?,
                     candidate_schema=?,receipt_json=?
                     WHERE request_id=? AND owner_id=? AND state='running'""",
-                           ("candidate" if active else "late_candidate", encoded, candidate_digest, self.clock(),
-                            RESPONSE_SCHEMA if record.get("schema") == RESPONSE_SCHEMA else "legacy",
+                           ("candidate" if active else "cancelled" if cancelled else "late_candidate",
+                            encoded, candidate_digest, self.clock(),
+                            REFERENCE_SCHEMA,
                             candidate_json(receipt), request_id, owner))
             else:
                 updated = None
@@ -751,6 +857,23 @@ class ModelRequestJournal:
                                 if expired else "MODEL_REQUEST_GENERATION_STALE")
         self.store.model_activity.update({"request_id": request_id, "attempt_id": owner}, {"state": "saved"})
         return restore_response(record)
+
+    @staticmethod
+    def _received_reference(db, request_id):
+        raw = db.execute("SELECT record_digest FROM model_received_candidates WHERE request_id=?", (request_id,)).fetchone()
+        if raw is None:
+            raise ValueError("MODEL_RECEIVED_BODY_MISSING")
+        return {"schema": REFERENCE_SCHEMA, "request_id": request_id, "record_digest": raw[0]}
+
+    def _process_received_candidate(self, saved):
+        with self.store.connect() as db:
+            raw = db.execute("SELECT * FROM model_received_candidates WHERE request_id=?", (saved["request_id"],)).fetchone()
+        if raw is None:
+            raise ProviderError("Original received body is unavailable", code="MODEL_RECEIVED_BODY_MISSING", response_received=True)
+        raw_saved = dict(saved)
+        raw_saved.update(candidate_json=raw["record_json"], candidate_digest=raw["record_digest"], candidate_schema="legacy")
+        original = self._read_candidate(raw_saved)
+        return process_received(original, json.loads(raw["bindings_json"]), saved["input_digest"])
 
     @staticmethod
     def _store_partial(db, request_id, owner, text):
@@ -774,7 +897,7 @@ class ModelRequestJournal:
             "partial_digest": digest(safe), "chunks": len(chunks)})
 
     def _record_local_failure(self, request_id, owner, error, receipt=None, trace_id="") -> str:
-        known = {"MODEL_STAGE_CANDIDATE_INVALID", "MODEL_RESPONSE_ENVELOPE_INVALID",
+        known = {"MODEL_STAGE_CANDIDATE_INVALID", "MODEL_RESPONSE_ENVELOPE_INVALID", "MODEL_RESPONSE_BODY_NOT_SAVED",
                  "MODEL_RESPONSE_TOTAL_LIMIT", "RECOVERY_CANDIDATE_SECRET_FIELD",
                  "RECOVERY_CANDIDATE_TOO_LARGE", "MODEL_RESPONSE_IDENTITY_MISMATCH"}
         raw = getattr(error, "code", "") or str(error)
@@ -804,16 +927,17 @@ class ModelRequestJournal:
         candidate_document_json(record, max_bytes=MAX_RESPONSE_BYTES)
 
     @staticmethod
-    def _store_record(db, request_id, encoded, record_digest):
+    def _store_record(db, request_id, encoded, record_digest, *, received=False):
         if len(encoded.encode("utf-8")) <= MAX_CANDIDATE_JSON_BYTES:
             return encoded
         # SQLite chunks share the request transaction and FK lifecycle. The
         # journal retains only the bounded manifest, never an unchecked blob.
         chunks = [encoded[offset:offset + 64 * 1024] for offset in range(0, len(encoded), 64 * 1024)]
-        db.execute("DELETE FROM model_response_chunks WHERE request_id=?", (request_id,))
-        db.executemany("INSERT INTO model_response_chunks VALUES(?,?,?,?)",
+        table = "model_received_candidate_chunks" if received else "model_response_chunks"
+        db.execute("DELETE FROM " + table + " WHERE request_id=?", (request_id,))
+        db.executemany("INSERT INTO " + table + " VALUES(?,?,?,?)",
                       ((request_id, index, value, digest(value)) for index, value in enumerate(chunks)))
-        return candidate_json({"schema": "openthesis.model-response-chunks.v1",
+        return candidate_json({"schema": "openthesis.received-body-chunks.v1" if received else "openthesis.model-response-chunks.v1",
             "request_id": request_id, "count": len(chunks), "bytes": len(encoded.encode("utf-8")),
             "record_digest": record_digest})
 
@@ -902,6 +1026,10 @@ class ModelRequestJournal:
         return None
 
     def _read_candidate(self, saved) -> dict:
+        from .reference_aliases import restore_saved_references
+        if saved["candidate_json"] is None and saved["response_received"]:
+            record, _receipt = self._process_received_candidate(saved)
+            return restore_saved_references(restore_response(record), saved["input_digest"])
         def unique_object(pairs):
             result = {}
             for key, value in pairs:
@@ -917,14 +1045,16 @@ class ModelRequestJournal:
             candidate = json.loads(saved["candidate_json"], object_pairs_hook=unique_object,
                                    parse_constant=reject_constant)
             candidate_json(candidate)
-            if isinstance(candidate, dict) and candidate.get("schema") == "openthesis.model-response-chunks.v1":
+            if isinstance(candidate, dict) and candidate.get("schema") in {
+                    "openthesis.model-response-chunks.v1", "openthesis.received-body-chunks.v1"}:
                 if (candidate.get("request_id") != saved["request_id"] or type(candidate.get("count")) is not int
                         or not 1 <= candidate["count"] <= 256 or type(candidate.get("bytes")) is not int
                         or not 0 < candidate["bytes"] <= MAX_RESPONSE_BYTES
                         or candidate.get("record_digest") != saved["candidate_digest"]):
                     raise ValueError("candidate_chunk_manifest_invalid")
                 with self.store.connect() as db:
-                    chunks = db.execute("SELECT * FROM model_response_chunks WHERE request_id=? ORDER BY ordinal",
+                    table = "model_received_candidate_chunks" if candidate["schema"] == "openthesis.received-body-chunks.v1" else "model_response_chunks"
+                    chunks = db.execute("SELECT * FROM " + table + " WHERE request_id=? ORDER BY ordinal",
                                         (saved["request_id"],)).fetchall()
                 if (len(chunks) != candidate["count"] or any(row["ordinal"] != index
                         or digest(row["content"]) != row["content_digest"] for index, row in enumerate(chunks))):
@@ -936,8 +1066,16 @@ class ModelRequestJournal:
                 self._validate_large_record(candidate)
             if not isinstance(candidate, dict) or digest(candidate) != saved["candidate_digest"]:
                 raise ValueError("candidate_digest_mismatch")
+            if candidate.get("schema") == REFERENCE_SCHEMA:
+                if candidate.get("request_id") != saved["request_id"]:
+                    raise ValueError("candidate_reference_changed")
+                with self.store.connect() as db:
+                    expected = self._received_reference(db, saved["request_id"])
+                if candidate != expected:
+                    raise ValueError("candidate_reference_digest_changed")
+                record, _receipt = self._process_received_candidate(saved)
+                return restore_saved_references(restore_response(record), saved["input_digest"])
             response = restore_response(candidate) if saved["candidate_schema"] == RESPONSE_SCHEMA else candidate
-            from .reference_aliases import restore_saved_references
             return restore_saved_references(response, saved["input_digest"])
         except (TypeError, ValueError, RecursionError) as exc:
             raise ProviderError("Stored model candidate failed integrity",

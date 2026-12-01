@@ -25,6 +25,8 @@ import type {
   AdaptiveResearchRunEnvelope,
   ResearchRequest,
   ResearchTaskSummary,
+  ResearchIntensity,
+  ResearchThinking,
 } from "../../types";
 import { parseVisionFallbackPolicy, visionFallbackSelectionFromPolicy } from "../../types";
 
@@ -254,6 +256,9 @@ export function NewResearchView({ bootstrap, copy, onOpenModelCenter, onOpenVisi
   const [runBudgetError, setRunBudgetError] = useState("");
   const [downloadFilings, setDownloadFilings] = useState(true);
   const [packId, setPackId] = useState(bootstrap.research_packs[0]?.pack_id ?? "");
+  const [intensity, setIntensity] = useState<ResearchIntensity>("standard");
+  const [thinking, setThinking] = useState<ResearchThinking>("auto");
+  const [independentReview, setIndependentReview] = useState(false);
   const [packs, setPacks] = useState<ResearchPackSummary[]>(bootstrap.research_packs);
   useEffect(() => {
     if (bootstrap.research_packs.length === 0) return;
@@ -291,6 +296,24 @@ export function NewResearchView({ bootstrap, copy, onOpenModelCenter, onOpenVisi
     () => configuredModels.filter((model) => modelEligibility(model, "text_chat").selectable),
     [configuredModels],
   );
+  const officialPack = packId === "official.long-term-fundamentals";
+  const thinkingLevels = usableModels.find(model => model.configured_model_id === primaryModelId)?.thinking_levels ?? [];
+  const selectedThinking = thinking === "auto" || thinkingLevels.includes(thinking) ? thinking : "auto";
+  const language = bootstrap.preferences.ui_language;
+  const optionCopy = language === "en"
+    ? { depth: "Research intensity", brief: "Brief", standard: "Standard", deep: "Deep", advanced: "Advanced research options",
+        thinking: "Model thinking", auto: "Automatic", defaultThinking: "Model default", off: "Off", low: "Low",
+        medium: "Medium", high: "High", max: "Maximum", review: "Independent AI review",
+        pack: "This research pack controls its required stages and checks." }
+    : language === "zh-Hant"
+      ? { depth: "研究強度", brief: "速覽", standard: "標準", deep: "深入", advanced: "進階研究選項",
+          thinking: "模型思考", auto: "自動", defaultThinking: "由模型決定", off: "關閉", low: "低",
+          medium: "中", high: "高", max: "最高", review: "獨立 AI 複核",
+          pack: "此研究套件決定必需的階段與核驗。" }
+      : { depth: "研究强度", brief: "速览", standard: "标准", deep: "深入", advanced: "高级研究选项",
+          thinking: "模型思考", auto: "自动", defaultThinking: "由模型决定", off: "关闭", low: "低",
+          medium: "中", high: "高", max: "最高", review: "独立 AI 复核",
+          pack: "此研究包决定必需的阶段和核验。" };
   useEffect(() => {
     let cancelled = false;
     void listConfiguredModels()
@@ -465,6 +488,9 @@ export function NewResearchView({ bootstrap, copy, onOpenModelCenter, onOpenVisi
         company: selected,
         download_filings: downloadFilings,
         pack_id: packId,
+        ...(officialPack ? { research_options: {
+          intensity, thinking: selectedThinking, independent_review: independentReview,
+        } } : {}),
         model: primary,
         compare_enabled: comparisons.length > 0,
         comparison_models: comparisons,
@@ -720,6 +746,23 @@ export function NewResearchView({ bootstrap, copy, onOpenModelCenter, onOpenVisi
           </div>
           <label className="pack-import">{copy.importPack}<input type="file" accept=".ot" onChange={(event) => void importPack(event.target.files?.[0])} /></label>
           {packMessage && <p className="pack-message" role="status">{packMessage}</p>}
+          {officialPack ? <>
+            <label>{optionCopy.depth}<select value={intensity} onChange={event => setIntensity(event.target.value as ResearchIntensity)}>
+              {(["brief", "standard", "deep"] as const).map(level => <option key={level} value={level}>{optionCopy[level]}</option>)}
+            </select></label>
+            <details className="setup-disclosure advanced-settings">
+              <summary>{optionCopy.advanced}</summary>
+              <label>{optionCopy.thinking}<select value={selectedThinking} disabled={!thinkingLevels.length}
+                onChange={event => setThinking(event.target.value as ResearchThinking)}>
+                <option value="auto">{thinkingLevels.length ? optionCopy.auto : optionCopy.defaultThinking}</option>
+                {thinkingLevels.map(level => <option key={level} value={level}>{optionCopy[level]}</option>)}
+              </select></label>
+              <label className="check-row">
+                <input type="checkbox" checked={independentReview} onChange={event => setIndependentReview(event.target.checked)} />
+                {optionCopy.review}
+              </label>
+            </details>
+          </> : <p className="field-caption">{optionCopy.pack}</p>}
           <section className="run-budget-settings" aria-labelledby={budgetTitleId}>
             <h4 id={budgetTitleId}>{copy.runBudgetTitle}</h4>
             <p className="field-caption" data-testid="run-budget-adaptive">{copy.runBudgetAdaptive}</p>

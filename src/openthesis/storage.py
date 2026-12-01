@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 
 SCHEMA_VERSION = 21
-STARTUP_MIGRATION = "startup-read-models-v21-r1"
+STARTUP_MIGRATION = "startup-read-models-v21-r7-local-verification-cache"
 
 
 class StorageSchemaError(RuntimeError):
@@ -733,6 +733,12 @@ class Storage:
                 db.execute(statement)
             from .research_execution.requests import SCHEMA_STATEMENTS as REQUEST_SCHEMA_STATEMENTS
             for statement in REQUEST_SCHEMA_STATEMENTS:
+                db.execute(statement)
+            from .research_execution.verification_cache import SCHEMA_STATEMENTS as LOCAL_VERIFICATION_SCHEMA
+            for statement in LOCAL_VERIFICATION_SCHEMA:
+                db.execute(statement)
+            from .storage_report_reads import SCHEMA_STATEMENTS as REPORT_READ_SCHEMA
+            for statement in REPORT_READ_SCHEMA:
                 db.execute(statement)
             from .storage_read_models import initialize_read_models
             self._startup_progress("building_read_models")
@@ -2680,8 +2686,10 @@ class Storage:
                 encoded, artifact.model_id, artifact.agent_id,
             ):
                 raise RuntimeError("ARTIFACT_IDENTITY_CONFLICT")
+        from .storage_report_selection import index_artifact
+        index_artifact(db, artifact)
         if artifact.artifact_type == "research-report":
-            self._append_report_revision_db(db, artifact.run_id, artifact.content)
+            self._append_report_revision_db(db, artifact.run_id, artifact.content, report_artifact_id=artifact.artifact_id)
         if existing is None and artifact.artifact_type in {"research-report", "stage-checkpoint"}:
             from .report_content import trusted_snapshot_for_artifact, read_trusted_snapshots, artifacts_for_trusted_input
             evidence_row = db.execute("""SELECT payload_json FROM artifacts
@@ -2696,16 +2704,10 @@ class Storage:
                 read_issues.append(_storage_issue(exc, "evidence-artifact", artifact.run_id))
             retained_nodes = None
             if artifact.content.get("mode") == "progressive-local":
-                originals = [dict(row) for row in db.execute(
-                    "SELECT artifact_id,run_id,artifact_type,payload_json FROM artifacts WHERE run_id=? AND artifact_id<>? ORDER BY rowid",
-                    (artifact.run_id, artifact.artifact_id))]
-                healthy_originals = []
-                for row in originals:
-                    try:
-                        row["content"] = load_payload(db, row.pop("payload_json"))
-                        healthy_originals.append(row)
-                    except (ValueError, TypeError) as exc:
-                        read_issues.append(_storage_issue(exc, "artifacts/" + row["artifact_id"], row["artifact_id"], artifact=True))
+                from .storage_report_reads import working_set
+                healthy_originals, origin_issues, _size = working_set(db, artifact.run_id,
+                    exclude_artifact_id=artifact.artifact_id, proof_only=True)
+                read_issues.extend(origin_issues)
                 retained_nodes = read_trusted_snapshots(artifacts_for_trusted_input(healthy_originals,
                     artifact.content.get("publication_input_digest", "")), run_id=artifact.run_id)
             if read_issues:
@@ -2723,6 +2725,13 @@ class Storage:
                     run_id=artifact.run_id, artifact_type="trusted-content-snapshot",
                     title=artifact.title, content=snapshot, model_id=artifact.model_id,
                     agent_id="trusted-content-commit", created_at=artifact.created_at))
+        if artifact.artifact_type == "research-report":
+            head = db.execute("SELECT revision_id FROM latest_report_revisions WHERE run_id=?", (artifact.run_id,)).fetchone()
+            if head is not None:
+                from .storage_report_reads import freeze_selection
+                # Bind only after the same transaction has committed the
+                # report's trusted snapshot and its original source proof.
+                freeze_selection(db, head[0], artifact.run_id, artifact.content, report_artifact_id=artifact.artifact_id)
 
     @staticmethod
     def _append_stage_attempt_db(db: sqlite3.Connection, attempt: "StageAttempt") -> None:
@@ -2971,11 +2980,14 @@ class Storage:
         cancel_check: Callable[[], bool],
     ) -> ResearchPublicationSnapshot:
         """CAS-append a trusted local revision without completing the run."""
-        from .report_content import trusted_snapshot_for_artifact
+        from .research_section_validation import proven_content_nodes
         if (artifact.run_id != snapshot.run_id or artifact.artifact_type != "research-report"
                 or artifact.content.get("mode") != "progressive-local"
                 or artifact.content.get("readiness", {}).get("complete") is not False
-                or trusted_snapshot_for_artifact(artifact.to_dict()) is None):
+                or not any(node.get("body") not in (None, "", [], {})
+                           for node in proven_content_nodes(
+                               artifact.content.get("report", {}),
+                               artifact.content.get("verification", {}).get("section_validation")))):
             raise ValueError("RESEARCH_PROGRESS_CONTRACT_INVALID")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3898,6 +3910,7 @@ class Storage:
         payload: dict[str, Any],
         *,
         expected_generation: int | None = None,
+        report_artifact_id: str | None = None,
     ) -> dict[str, Any]:
         """Append and advance a report revision inside the caller transaction."""
 
@@ -3940,6 +3953,9 @@ class Storage:
         )
         from .storage_comparison import write_revision_context
         write_revision_context(db, revision_id, run_id)
+        from .storage_report_reads import freeze_selection
+        if report_artifact_id is None:
+            freeze_selection(db, revision_id, run_id, payload)
         if latest is None:
             db.execute(
                 "INSERT INTO latest_report_revisions(run_id, revision_id, generation) VALUES(?, ?, ?)",
@@ -4124,6 +4140,22 @@ class Storage:
                     issues.append({**_storage_issue(exc, "artifacts/" + str(row["artifact_id"]) + "/content", str(row["artifact_id"]), artifact=True),
                                    "artifact_type": str(row["artifact_type"]), "impact_scope": "artifact"})
         return StorageReadResult(tuple(results), tuple(issues))
+
+    def read_report_snapshot(self, run_id: str) -> dict:
+        from .storage_report_reads import read_snapshot
+        with self.connect() as db:
+            db.execute("BEGIN")
+            return read_snapshot(db, run_id)
+
+    def read_research_working_set(self, run_id: str, *, proof_only: bool = False) -> list[dict]:
+        from .storage_report_reads import working_set
+        with self.connect() as db:
+            records, issues, _bytes = working_set(db, run_id, proof_only=proof_only)
+        # Preserve corruption as an explicit recovery gap, not an old success.
+        if issues:
+            records.append({"artifact_id": run_id + ":working-set-read-issues", "run_id": run_id,
+                "artifact_type": "storage-read-diagnostic", "title": "Saved input integrity", "content": {"issues": issues}})
+        return records
 
     def save_thesis_version(
         self,

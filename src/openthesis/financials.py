@@ -150,6 +150,17 @@ class FinancialTension:
 
 
 def _fact_money_metadata(fact: dict[str, Any]) -> dict[str, Any]:
+    cost_basis = ""
+    lineage = fact.get("normalization_lineage")
+    if (fact.get("concept") == "cost_of_revenue" and isinstance(lineage, dict)
+            and lineage.get("value_transform") == "identity"
+            and isinstance(fact.get("value"), (int, float)) and fact["value"] < 0):
+        from .financial_contracts import source_numeric_token
+        from .financial_taxonomy import cost_row_concept
+        displayed = source_numeric_token(str(lineage.get("raw_value") or ""))
+        if (displayed.startswith("-") or displayed.startswith("(") and displayed.endswith(")")) and (
+                cost_row_concept(fact.get("raw_text")) == "cost_of_revenue"):
+            cost_basis = "signed_expense"
     return {
         "company_id": str(fact.get("company_cik") or fact.get("company_id") or ""),
         "entity": str(fact.get("entity") or "").strip().casefold(),
@@ -165,6 +176,7 @@ def _fact_money_metadata(fact: dict[str, Any]) -> dict[str, Any]:
         "period": _period(fact.get("fiscal_period")),
         "period_end": str(fact.get("end_date", "")),
         "period_start": str(fact.get("start_date") or fact.get("period_start") or ""),
+        **({"cost_basis": cost_basis} if cost_basis else {}),
     }
 
 
@@ -916,18 +928,23 @@ def calculate_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         revenue = values.get("revenue")
         gross_profit = values.get("gross_profit")
         cost_of_revenue = values.get("cost_of_revenue")
+        revenue_source = money_fact_metadata.get((year, "revenue"))
+        cost_source = money_fact_metadata.get((year, "cost_of_revenue"))
+        signed_cost = bool(cost_source and cost_source.get("cost_basis") == "signed_expense")
+        gross_profit_basis = "reported" if gross_profit is not None else None
+        gross_profit_sources = []
         if (
             gross_profit is None
             and revenue is not None
             and revenue >= 0
             and cost_of_revenue is not None
-            and cost_of_revenue >= 0
-            and _compatible_gross_profit_inputs(
-                money_fact_metadata.get((year, "revenue")),
-                money_fact_metadata.get((year, "cost_of_revenue")),
-            )
+            and (cost_of_revenue >= 0 or signed_cost)
+            and _compatible_gross_profit_inputs(revenue_source, cost_source)
         ):
-            gross_profit = revenue - cost_of_revenue
+            gross_profit = revenue + cost_of_revenue if signed_cost else revenue - cost_of_revenue
+            gross_profit_basis = ("revenue_plus_signed_cost_of_revenue" if signed_cost
+                                  else "revenue_minus_cost_of_revenue")
+            gross_profit_sources = ["fact:" + item["fact_id"] for item in (revenue_source, cost_source)]
         operating_income = values.get("operating_income")
         net_income = values.get("net_income")
         operating_cash_flow = values.get("operating_cash_flow")
@@ -1049,13 +1066,8 @@ def calculate_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "comparison_versions": comparison_versions,
                 "operating_margin": safe_divide(operating_income, revenue),
                 "gross_margin": safe_divide(gross_profit, revenue),
-                "gross_profit_basis": (
-                    "reported"
-                    if values.get("gross_profit") is not None
-                    else "revenue_minus_cost_of_revenue"
-                    if gross_profit is not None
-                    else None
-                ),
+                "gross_profit_basis": gross_profit_basis,
+                **({"gross_profit_evidence_ids": gross_profit_sources} if gross_profit_sources else {}),
                 "operating_income_growth": growth_rate(operating_income, previous.get("operating_income")),
                 "operating_income_growth_status": "unresolved_restatement" if "operating_income" in comparison_versions else growth_status(operating_income, previous.get("operating_income")),
                 "net_income_growth": net_income_growth,
@@ -1354,7 +1366,9 @@ def fcf_sensitivity_analysis(metrics: list[dict[str, Any]], *, currency: str,
         return {"status": "insufficient_data", "reason": "cash_flow_identity_conflict"}
     if money.normalized_value <= 0:
         return {"status": "insufficient_data", "reason": "non_positive_annual_cash_flow",
-                "base_fcf_period": f"{period.year} FY", "evidence_ids": list(source_ids)}
+                "base_fcf_period": f"{period.year} FY", "period_end": period.period_end,
+                "base_free_cash_flow": money.normalized_value, "currency": currency,
+                "evidence_ids": list(source_ids)}
     try:
         sensitivity = [{"fcf_growth": growth, "equity_value": discounted_cash_flow_value(
             money.normalized_value, growth, discount_rate, terminal_growth, horizon_years)}

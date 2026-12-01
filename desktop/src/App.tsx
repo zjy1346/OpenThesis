@@ -90,6 +90,7 @@ export default function App() {
     retryGrowth,
     retryRecoveryStage,
     revalidateSaved,
+    reviewSaved,
     retryFinancials,
     rebuildFinancials,
     refreshFinancialReport,
@@ -233,6 +234,7 @@ export default function App() {
       // still available when the durable plan permits it.
       onRetryRecoveryStage: retryRecoveryStage,
       onRevalidateSaved: revalidateSaved,
+      onReviewSaved: reviewSaved,
       onConfigureCloud: () => navigateTo("models"),
     } : {
       onRetryModelStages: retryModelStages,
@@ -240,6 +242,7 @@ export default function App() {
       onRetryGrowth: retryGrowth,
       onRetryRecoveryStage: retryRecoveryStage,
       onRevalidateSaved: revalidateSaved,
+      onReviewSaved: reviewSaved,
       onRetryFinancials: retryFinancials,
       onRebuildFinancials: rebuildFinancials,
       onRefreshFinancialReport: refreshFinancialReport,

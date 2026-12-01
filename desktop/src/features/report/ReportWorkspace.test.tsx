@@ -14,6 +14,24 @@ vi.mock("../../backend", () => ({
 }));
 
 describe("report presentation", () => {
+  it.each(["en", "zh-CN", "zh-Hant"] as const)("separates annual success from interim gaps in %s", (language) => {
+    const copy = COPY[language];
+    render(<ReportWorkspace copy={copy} report={{ run_id: "split-health", ticker: "002594.SZ", company_name: "BYD",
+      status: "partial", report_language: language, markdown: "# Saved analysis", html: "",
+      report_readiness: { state: "substantive_partial", complete: false, substantive_sections: ["growth_opportunities"],
+        missing_sections: ["financial_quality"], missing_stages: ["financial-analyst"], issues: [],
+        recovery_action: "resume_or_repair_missing_research_stages" },
+      financial_status: { state: "complete", annual_state: "complete", overall_state: "warning", interim_state: "warning",
+        interim_pending_periods: ["2026-03-31 Q1"], retryable: true, history_years: 5,
+        expected_periods: [], available_periods: [], missing_periods: [], nodes: [], issues: [],
+        attempt_count: 1, last_stage: "filing-validation", last_error: "", updated_at: "", next_action: "retry_failed_nodes",
+        model_calls: 0, token_delta: 0 },
+    }} />);
+    expect(screen.getByText(`${copy.financialAnnualEvidence}: ${copy.financialComplete}`)).toBeVisible();
+    expect(screen.getByText(`${copy.financialInterimEvidence}: ${copy.financialInterimPending.replace("{periods}", "2026-03-31 Q1")}`)).toBeVisible();
+    expect(screen.getByLabelText(copy.financialEvidenceStatus)).toHaveAttribute("data-state", "warning");
+    expect(screen.getByText(new RegExp(copy.reportStageLabels["financial-analyst"]))).toBeVisible();
+  });
   it.each(["completed", "partial"] as const)("exports research diagnostics for a %s report without requiring financial diagnostics", async (status) => {
     const diagnostics = {
       schema: "openthesis.research-diagnostics.v1",

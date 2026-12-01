@@ -5,8 +5,10 @@ full-content SHA remain mandatory on write and read; callers own transactions.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
+import threading
 
 from .contracts import MAX_CANDIDATE_JSON_BYTES, candidate_document_json, candidate_json, digest
 
@@ -17,6 +19,9 @@ CHUNK_CHARS = 64 * 1024
 SCHEMA_STATEMENT = """CREATE TABLE IF NOT EXISTS candidate_payload_chunks (
     payload_digest TEXT NOT NULL, ordinal INTEGER NOT NULL, content TEXT NOT NULL,
     content_digest TEXT NOT NULL, PRIMARY KEY(payload_digest,ordinal))"""
+_VERIFIED_CANONICAL_DIGESTS: OrderedDict[tuple[str, int], None] = OrderedDict()
+_VERIFIED_LOCK = threading.Lock()
+_MAX_VERIFIED_DIGESTS = 512
 
 
 def strict_loads(encoded):
@@ -53,10 +58,10 @@ def store_payload(db, value):
                            "count": len(chunks), "bytes": len(encoded.encode("utf-8"))})
 
 
-def load_payload(db, encoded):
+def load_payload(db, encoded, *, with_size=False):
     value = strict_loads(encoded)
     if not isinstance(value, dict) or value.get("schema") != SCHEMA:
-        return value
+        return (value, len(encoded.encode("utf-8"))) if with_size else value
     fingerprint = value.get("payload_digest")
     if (set(value) != {"schema", "payload_digest", "count", "bytes"}
             or not isinstance(fingerprint, str) or len(fingerprint) != 64
@@ -76,7 +81,20 @@ def load_payload(db, encoded):
     if (len(complete.encode("utf-8")) != value["bytes"]
             or hashlib.sha256(complete.encode("utf-8")).hexdigest() != fingerprint):
         raise ValueError("RECOVERY_PAYLOAD_INTEGRITY_INVALID")
-    decoded = strict_loads(complete)
-    if candidate_document_json(decoded) != complete:
-        raise ValueError("RECOVERY_PAYLOAD_INTEGRITY_INVALID")
-    return decoded
+    cache_id = (fingerprint, value["bytes"])
+    with _VERIFIED_LOCK:
+        verified = cache_id in _VERIFIED_CANONICAL_DIGESTS
+        if verified:
+            _VERIFIED_CANONICAL_DIGESTS.move_to_end(cache_id)
+    if verified:
+        decoded = json.loads(complete)
+    else:
+        decoded = strict_loads(complete)
+        if candidate_document_json(decoded) != complete:
+            raise ValueError("RECOVERY_PAYLOAD_INTEGRITY_INVALID")
+        with _VERIFIED_LOCK:
+            _VERIFIED_CANONICAL_DIGESTS[cache_id] = None
+            _VERIFIED_CANONICAL_DIGESTS.move_to_end(cache_id)
+            while len(_VERIFIED_CANONICAL_DIGESTS) > _MAX_VERIFIED_DIGESTS:
+                _VERIFIED_CANONICAL_DIGESTS.popitem(last=False)
+    return (decoded, value["bytes"]) if with_size else decoded

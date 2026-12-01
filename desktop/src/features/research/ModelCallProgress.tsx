@@ -416,6 +416,10 @@ export function ModelCallProgress({ calls, agentStates = {}, language, cancellin
                   {USAGE_KEYS.map((key, usageIndex) => <div key={key}><dt>{detailLabels[usageIndex]}</dt><dd>{usageValue(attempt.usage?.[key], language, copy.unknown)}</dd></div>)}
                   {attempt.purpose !== undefined && <div><dt>{copy.purpose}</dt><dd>{purposeLabel(attempt.purpose, copy)}</dd></div>}
                   {attempt.diagnostics?.input_bytes !== undefined && <div><dt>{copy.inputBytes}</dt><dd>{usageValue(attempt.diagnostics.input_bytes, language, copy.unknown)}</dd></div>}
+                  {attempt.diagnostics?.thinking_requested && <>
+                    <div><dt>{language === "en" ? "Requested thinking" : language === "zh-Hant" ? "請求的思考檔位" : "请求的思考档位"}</dt><dd>{attempt.diagnostics.thinking_requested}</dd></div>
+                    <div><dt>{language === "en" ? "Sent thinking" : language === "zh-Hant" ? "已送出的思考檔位" : "发送的思考档位"}</dt><dd>{attempt.diagnostics.thinking_sent ?? (language === "en" ? "Model default" : language === "zh-Hant" ? "由模型決定" : "由模型决定")}</dd></div>
+                  </>}
                   {attempt.diagnostics?.input_tokens_estimate !== undefined && <div><dt>{copy.estimatedInputTokens}</dt><dd>{usageValue(attempt.diagnostics.input_tokens_estimate, language, copy.unknown)}</dd></div>}
                   {attempt.diagnostics?.token_counting_method !== undefined && <div><dt>{copy.estimationMethod}</dt><dd>{attempt.diagnostics.token_counting_method === null
                     ? copy.unknown : estimationMethodLabel(attempt.diagnostics.token_counting_method, copy)}</dd></div>}

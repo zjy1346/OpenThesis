@@ -197,9 +197,9 @@ def _select_capex_candidate(options: list[_Candidate]) -> _Candidate:
 
 
 _STATEMENT_TITLES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("balance_sheet", ("合并资产负债表", "资产负债表", "consolidated balance sheet", "statement of financial position")),
-    ("income_statement", ("合并利润表", "利润表", "consolidated income statement", "statement of profit or loss")),
-    ("cash_flow", ("合并现金流量表", "现金流量表", "consolidated cash flow statement", "statement of cash flows")),
+    ("balance_sheet", ("合并及公司资产负债表", "合併及公司資產負債表", "合并资产负债表", "资产负债表", "consolidated balance sheet", "statement of financial position")),
+    ("income_statement", ("合并及公司利润表", "合併及公司利潤表", "合并利润表", "利润表", "consolidated income statement", "statement of profit or loss")),
+    ("cash_flow", ("合并及公司现金流量表", "合併及公司現金流量表", "合并现金流量表", "现金流量表", "consolidated cash flow statement", "statement of cash flows")),
 )
 
 
@@ -524,6 +524,9 @@ def _looks_like_financial_statement(text: str) -> bool:
     return any(
         label in header
         for label in (
+            "合并及公司资产负债表",
+            "合并及公司利润表",
+            "合并及公司现金流量表",
             "合并资产负债表",
             "合并利润表",
             "合并现金流量表",

@@ -54,6 +54,28 @@ def _mark_incomplete_output(candidate: dict[str, Any]) -> dict[str, Any]:
                                               "state": "pending"}}
 
 
+def _empty_length_recovery_budget(candidate, request):
+    """A changed delivery plan for a received cutoff with no usable structure.
+
+    No inference about reasoning usage or vendor identity. Explicit route
+    limits travel in the gateway receipt and must never be raised here.
+    """
+    if (not _incomplete_output(candidate)
+            or candidate.get("_response_error") not in {"empty_content", "invalid_json"}
+            or candidate.get("structured_output_valid") is True
+            or type(request.max_output_tokens) is not int):
+        return None
+    meta = candidate.get("_response_meta") or {}
+    applied = meta.get("output_budget_tokens")
+    ceiling = meta.get("output_budget_hard_limit_tokens")
+    if type(applied) is not int or applied <= 0 or applied < request.max_output_tokens:
+        return None
+    target = min(2_147_483_647, max(applied, request.max_output_tokens) * 2)
+    if type(ceiling) is int and ceiling > 0:
+        target = min(target, ceiling)
+    return target if target > applied else None
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderContextCapability:
     """Shape threshold; never authorization to truncate source material."""
@@ -213,28 +235,28 @@ class ModelStageExecutor:
         gate = deepcopy(material_adequacy) if material_adequacy is not None else None
         if gate is not None and gate.get("status") == "insufficient":
             return insufficient_material_result(gate, language)
-        from .input_budget import input_measurement
-        measurement = input_measurement(self.provider, request.system_prompt, request.user_prompt)
+        from .input_budget import assess_request_input
         budget_provider = self.provider
         if request.max_output_tokens is not None and callable(getattr(budget_provider, "for_output_budget", None)):
             budget_provider = budget_provider.for_output_budget(request.max_output_tokens)
-        capability = provider_context_capability(budget_provider)
+        def assess(prompt, provider=budget_provider, *, json_mode=request.json_mode, allowance=request.max_output_tokens):
+            return assess_request_input(provider, provider_context_capability(provider), request.system_prompt, prompt,
+                json_mode=json_mode, output_reserve=allowance,
+                explicit_byte_limit=request.max_input_bytes if request.input_limit_kind == "explicit_bytes" else None)
+        def blocked(value):
+            return value["decision"] in {"physical_overflow", "token_overflow"}
         def exceeds_input(prompt):
-            counted = measurement if prompt == request.user_prompt else input_measurement(
-                budget_provider, request.system_prompt, prompt)
-            size = counted["input_bytes"]
-            physical = capability.explicit_max_input_bytes
-            return ((request.input_limit_kind == "explicit_bytes" and request.max_input_bytes is not None and size > request.max_input_bytes)
-                or physical is not None and size > physical
-                or counted["exact"] and capability.context_is_declared and counted["tokens"] > capability.available_input_tokens)
-        input_exceeded = exceeds_input(request.user_prompt)
-        if input_exceeded:
-            raise SynthesisContextLimitError(
-                [{"name": request.stage_id, "bytes": request.input_bytes}],
-                request.max_input_bytes or capability.max_input_bytes, required_bytes=request.input_bytes,
-                counting_mode=("explicit_physical_bytes" if request.input_limit_kind == "explicit_bytes"
-                               or capability.explicit_max_input_bytes is not None else measurement["method"]),
-            )
+            return blocked(assess(prompt))
+        def check_budget(value):
+            if blocked(value):
+                physical = value["decision"] == "physical_overflow"
+                raise SynthesisContextLimitError(
+                    [{"name": request.stage_id, "bytes": value["checked_bytes"]}],
+                    value["request_body_limit_bytes"] if physical else provider_context_capability(budget_provider).max_input_bytes,
+                    required_bytes=value["checked_bytes"],
+                    counting_mode="explicit_physical_bytes" if physical else value["method"])
+        measurement = assess(request.user_prompt)
+        check_budget(measurement)
         result: dict[str, Any] | None = None
         error: BaseException | None = None
         request_scope = self.request_journal.capture_scope() if self.request_journal is not None else None
@@ -242,6 +264,7 @@ class ModelStageExecutor:
         def invoke() -> None:
             nonlocal result, error, request
             retries, wait_total = 0, 0.0
+            output_recovery_budget = None
             try:
                 while True:
                     if self.cancel_check():
@@ -251,10 +274,19 @@ class ModelStageExecutor:
                                            field_patch=(), claim_plan=None, transient_retry=False):
                             queued_at = time.monotonic()
                             provider = self.provider
+                            options = getattr(self.request_journal, "research_options", None)
+                            if options and callable(getattr(provider, "for_thinking", None)):
+                                requested = options["thinking"]
+                                critical = any(key in request.stage_id for key in (
+                                    "financial", "counter", "skeptic", "synthes", "assertion"))
+                                inexpensive = format_compensation or output_repair or field_patch or claim_plan
+                                level = (("high" if critical and not inexpensive else "low")
+                                         if requested == "auto" else requested)
+                                provider = provider.for_thinking(requested, level)
                             if request.max_output_tokens is not None and callable(getattr(provider, "for_output_budget", None)):
                                 # Repairs deliver only a targeted delta, not a
                                 # rewritten full stage under its original cap.
-                                allowance = request.max_output_tokens
+                                allowance = output_recovery_budget if output_repair and output_recovery_budget else request.max_output_tokens
                                 provider = provider.for_output_budget(allowance)
                             note_queued = getattr(self.request_journal, "note_queued_work", None)
                             if callable(note_queued):
@@ -269,8 +301,11 @@ class ModelStageExecutor:
                                     {"configured_model_id": getattr(config, "configured_model_id", "")})
                             if context is not None and callable(getattr(provider, "for_model_events", None)):
                                 provider = provider.for_model_events(context,
-                                    lambda event: self.request_journal.store.model_activity.update(context, event),
+                                    lambda event: self.request_journal.observe_wire_activity(context, event),
                                     lambda: self.request_journal.store.model_activity.is_cancel_requested(context))
+                                deadline = self.request_journal.automatic_deadline
+                                if deadline is not None and callable(getattr(provider, "for_request_budget", None)):
+                                    provider = provider.for_request_budget(deadline)
                             def cancel_wait():
                                 time_gate = getattr(self.request_journal, "ensure_automatic_time_available", None)
                                 if callable(time_gate):
@@ -292,10 +327,12 @@ class ModelStageExecutor:
                                         if claim_plan is not None else
                                         field_repair_prompt(request.user_prompt, request.output_contract, field_patch) if field_patch else
                                         output_repair_prompt(request.user_prompt) if output_repair else request.user_prompt)
+                                    check_budget(assess(effective_prompt, provider, json_mode=json_mode,
+                                        allowance=output_recovery_budget if output_repair and output_recovery_budget else request.max_output_tokens))
                                     if self.request_journal is not None:
                                         self.request_journal.note_preparation(queue_seconds, max(0, time.monotonic() - preparation_at))
                                         self.request_journal.record_wire_diagnostics(request.system_prompt, effective_prompt,
-                                            provider=provider, purpose="claim_repair" if claim_plan is not None else
+                                            provider=provider, json_mode=json_mode, purpose="claim_repair" if claim_plan is not None else
                                             "field_repair" if field_patch else "output_repair" if output_repair else
                                             "format_repair" if format_compensation else "transport_retry" if transient_retry
                                             else request.purpose,
@@ -359,11 +396,27 @@ class ModelStageExecutor:
                                 raise
                         candidate = request.decode_candidate(candidate)
                         if _incomplete_output(candidate):
-                            # Length is not a new research gap or permission to
-                            # resend all sources at successively larger limits.
-                            # Closed objects survive; the host can request only
-                            # a specific missing object under the shared budget.
+                            # Preserve closed objects for targeted continuation.
+                            # Only a cutoff with no usable structure can use the
+                            # one separately journalled larger delivery below;
+                            # it still shares all run/incident/route limits.
                             candidate = _mark_incomplete_output(candidate)
+                            output_recovery_budget = _empty_length_recovery_budget(candidate, request)
+                            if (output_recovery_budget is not None and self.request_journal is not None
+                                    and not single_attempt and request.json_mode
+                                    and callable(getattr(self.provider, "generate_once", None))
+                                    and callable(getattr(self.provider, "for_output_budget", None))):
+                                recovery_provider = self.provider.for_output_budget(output_recovery_budget)
+                                repair_prompt = output_repair_prompt(request.user_prompt)
+                                fits = not blocked(assess(repair_prompt, recovery_provider,
+                                                          allowance=output_recovery_budget))
+                                if fits:
+                                    try:
+                                        candidate = self.request_journal.recover_output(request,
+                                            lambda: scheduled_call(request.json_mode, output_repair=True), request_scope)
+                                    except Exception as recovery_error:
+                                        candidate = {**candidate, "_output_repair": {
+                                            "state": "pending", "code": _repair_failure_code(recovery_error)}}
                         candidate = normalize_stage_output(candidate, request.output_contract)
                         if (self.request_journal is not None and not single_attempt and request.json_mode
                                 and callable(getattr(self.provider, "generate_once", None))

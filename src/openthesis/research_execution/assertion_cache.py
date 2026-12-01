@@ -82,12 +82,14 @@ def bind_assertion_request(journal, queries, protocol, stage_id, request):
     store = getattr(journal, "store", None)
     if store is None:
         return
-    configuration = journal.stage_configuration(stage_id)
+    scope = journal.capture_scope() if callable(getattr(journal, "capture_scope", None)) else None
+    physical_stage = scope[0] if scope else stage_id
+    configuration = journal.stage_configuration(physical_stage)
     with store.connect() as db:
         db.executemany("""INSERT INTO model_assertion_requests VALUES(?,?,?,?,?,?)
             ON CONFLICT(run_id,assertion_id,protocol) DO UPDATE SET stage_id=excluded.stage_id,
             input_digest=excluded.input_digest,configuration=excluded.configuration""",
-            [(journal.run_id, query["assertion_id"], protocol, stage_id, request.input_digest, configuration) for query in queries])
+            [(journal.run_id, query["assertion_id"], protocol, physical_stage, request.input_digest, configuration) for query in queries])
 
 
 def recover_received_proofs(journal, queries, protocol):
@@ -103,14 +105,17 @@ def recover_received_proofs(journal, queries, protocol):
     from ..research_assertions import validate_response
     recovered = {}
     with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         rows = db.execute("""SELECT b.assertion_id,j.* FROM model_assertion_requests b
-            JOIN model_request_journal j ON j.run_id=b.run_id AND j.stage_id=b.stage_id
+            JOIN model_request_journal j ON j.run_id=b.run_id AND
+              (j.stage_id=b.stage_id OR instr(b.stage_id,j.stage_id||':wave:')=1)
               AND j.input_digest=b.input_digest AND j.configuration_fingerprint=b.configuration
             JOIN model_stage_request_heads h ON h.run_id=j.run_id AND h.stage_id=j.stage_id
               AND h.generation=j.generation
             WHERE b.run_id=? AND b.protocol=? AND j.purpose='semantic_verification'
-              AND j.response_received=1 AND j.state IN ('candidate','late_candidate')""",
-            (journal.run_id, protocol)).fetchall()
+              AND j.response_received=1 AND (j.state IN ('candidate','late_candidate','local_processing_failed')
+                OR j.state='running' AND j.lease_until<=?)""",
+            (journal.run_id, protocol, journal.clock())).fetchall()
         expected = {query["assertion_id"]: query for query in queries}
         grouped = {}
         for row in rows:
@@ -121,6 +126,8 @@ def recover_received_proofs(journal, queries, protocol):
             try:
                 # Digest/type validation is identical to exact journal replay.
                 # Merely reading a known body does not clear an unknown lease.
+                if row["state"] != "candidate" and not journal._recover_received(db, row):
+                    continue
                 candidate = journal._read_candidate(row)
                 recovered.update(validate_response(candidate, relevant, row["configuration_fingerprint"]))
             except (ValueError, TypeError):
@@ -210,6 +217,22 @@ def read_proofs(journal, queries, protocol):
             and item.get("state") in {"supported", "contradicted"}}
 
 
+def load_run_proofs(journal, protocol, *, include_unresolved: bool = False):
+    """Load all persisted proofs for one run/protocol in a single query."""
+    allowed = {"supported", "contradicted"} | ({"unresolved"} if include_unresolved else set())
+    store = getattr(journal, "store", None)
+    if store is None:
+        records = list(_memory(journal)["proofs"].values())
+    else:
+        with store.connect() as db:
+            records = [json.loads(row[0]) for row in db.execute(
+                "SELECT proof_json FROM model_assertion_proofs WHERE run_id=? AND protocol=?",
+                (journal.run_id, protocol))]
+    return {item["assertion_id"]: deepcopy(item) for item in records if isinstance(item, dict)
+            and isinstance(item.get("assertion_id"), str) and item.get("protocol") == protocol
+            and item.get("state") in allowed}
+
+
 def save_proofs(journal, proofs, protocol):
     if journal is None or not proofs:
         return
@@ -242,15 +265,68 @@ def unknown_assertions(journal):
             for identity in batch.get('assertion_ids', ()) if isinstance(identity, str)}
 
 
+def review_status(store, run_id, *, enabled=False):
+    """Read persisted review outcomes independently of report readiness."""
+    with store.connect() as db:
+        waves = [json.loads(row[0]) for row in db.execute(
+            "SELECT flow_json FROM model_assertion_flows WHERE run_id=? AND instr(stage_id,':wave:')>0 ORDER BY rowid",
+            (run_id,))]
+        proofs = {row[0]: json.loads(row[1]) for row in db.execute(
+            "SELECT assertion_id,proof_json FROM model_assertion_proofs WHERE run_id=?", (run_id,))}
+    if not waves:
+        return {"state": "pending" if enabled else "disabled", "submission_state": "not_submitted",
+                "reviewed_claims": 0, "contradictions": 0}
+    current = waves[-1]
+    decided = {key for key, item in proofs.items() if item.get("state") in {"supported", "contradicted"}}
+    unresolved = set(current.get("unresolved_assertion_ids", ())) - decided
+    unknown = set(current.get("unknown_submission_assertion_ids", ())) | {
+        key for batch in current.get("batches", ()) if batch.get("submission_state") == "remote_unknown"
+        for key in batch.get("assertion_ids", ())
+    }
+    state = ("unknown" if unknown.intersection(unresolved) else "pending"
+             if unresolved else "completed")
+    return {"state": state,
+            "unresolved_claims": len(unresolved),
+            "reviewed_claims": sum(item.get("state") in {"supported", "contradicted"} for item in proofs.values()),
+            "contradictions": sum(item.get("state") == "contradicted" for item in proofs.values())}
+
+
 def read_flow(journal, stage_id, queries):
     key = flow_key(queries)
     store = getattr(journal, "store", None)
     if store is None:
-        return deepcopy(_memory(journal)["flows"].get((stage_id, key), {}))
-    with store.connect() as db:
-        row = db.execute("SELECT flow_json FROM model_assertion_flows WHERE run_id=? AND stage_id=? AND query_digest=?",
-                         (journal.run_id, stage_id, key)).fetchone()
-    return json.loads(row[0]) if row else {}
+        entries = _memory(journal)["flows"]
+        direct = deepcopy(entries.get((stage_id, key), {}))
+        waves = [value for (stage, _key), value in entries.items() if ":wave:" in stage]
+    else:
+        with store.connect() as db:
+            row = db.execute("SELECT flow_json FROM model_assertion_flows WHERE run_id=? AND stage_id=? AND query_digest=?",
+                             (journal.run_id, stage_id, key)).fetchone()
+            direct = json.loads(row[0]) if row else {}
+            waves = [json.loads(row[0]) for row in db.execute(
+                "SELECT flow_json FROM model_assertion_flows WHERE run_id=? AND instr(stage_id,':wave:')>0 ORDER BY rowid",
+                (journal.run_id,))]
+    # A ready wave can contain several roles. Stage spelling is not proof
+    # identity: match the exact host assertion IDs (body+scope+source+rules),
+    # never a substring or a bare wave label. This is flow observability only;
+    # read_proofs/validate_response still own every semantic verdict.
+    identities = {item["assertion_id"] for item in queries}
+    batches = {}
+    for flow in [*waves, direct]:
+        for batch in flow.get("batches", ()):
+            relevant = sorted(identities.intersection(batch.get("assertion_ids", ())))
+            if not relevant:
+                continue
+            item = {**deepcopy(batch), "assertion_ids": relevant, "assertions": len(relevant)}
+            batches[(item.get("input_digest"), tuple(relevant))] = item
+    if not batches:
+        return direct
+    records = list(batches.values())
+    received = sum(item.get("submission_state") == "received" for item in records)
+    return {**direct, "batches": records, "received_candidates": received,
+            "submitted_batches": sum(item.get("submission_state") != "not_submitted" for item in records),
+            "submission_state": "remote_unknown" if any(item.get("submission_state") == "remote_unknown" for item in records)
+                                else "received" if received else "not_submitted"}
 
 
 def save_flow(journal, stage_id, queries, flow):

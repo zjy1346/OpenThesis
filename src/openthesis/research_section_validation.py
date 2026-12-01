@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any, Callable, Mapping, Sequence
 from .research_claim_dedup import deduplicate_claims
-from .research_assertions import current_assertions, independent_sentences
+from .research_assertions import current_assertions, independent_sentences, local_research_proofs
 
 
 SECTION_PROOF_VERSION = "evidence-bound-sections-v11-purpose-bound"
@@ -24,7 +24,7 @@ _ASSERTION_PROOF_VERSIONS = {*DISPLAY_PENDING_PROOF_VERSIONS,
 _READABLE_PROOF_VERSIONS = {*_ASSERTION_PROOF_VERSIONS, "evidence-bound-sections-v7-source-dependencies", "evidence-bound-sections-v6-role-quantities"}
 _VERIFIED = frozenset({"numeric_verified", "text_supported"})
 _REFERENCES = frozenset({"evidence_ids", "source_evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids",
-                         "supporting_evidence", "contradicting_evidence"})
+                         "supporting_evidence", "contradicting_evidence", "assigned_evidence_ids", "input_evidence_ids"})
 _OPPOSING_REFERENCES = frozenset({"contradicting_evidence_ids", "contradicting_evidence"})
 _CLAIM_REFERENCES = frozenset({"claim_ids", "input_claim_ids"})
 _LABELS = frozenset({"name", "title", "label", "kind", "type", "confidence", "severity", "role",
@@ -45,11 +45,14 @@ def is_structural_content_path(path: str) -> bool:
         return True
     leaf = re.sub(r"\[\d+\]", "", path.rsplit(".", 1)[-1])
     return leaf in {"section_id", "section_ids", "claim_id", "fact_id", "document_id", "opportunity_id",
-                    "source_evidence_ids", "as_of", "supporting_evidence_count", "contradicting_evidence_count"}
+                    *_REFERENCES, "input_fact_ids", "as_of", "supporting_evidence_count", "contradicting_evidence_count"}
 _SKIP = frozenset({"structured_output_valid", "trusted_channels"})
 _NONFACTUAL = frozenset({"assumption", "forecast", "scenario", "risk", "opinion", "question", "unresolved", "method", "methodology"})
 _FACTUAL_FIELDS = frozenset({"historical_facts", "reported_facts", "actuals", "source_facts"})
 _HISTORICAL = re.compile(r"\b(?:was|were|reported|recorded|achieved|actual|historical)\b|实际|實際|已实现|已實現|历史|歷史", re.I)
+_DEFINITE_EVENT = re.compile(
+    r"\b(?:confirmed|announced|acquired|purchased|completed|sold|launched|signed|closed|opened)\b"
+    r"|已(?:确认|確認|宣布|收购|收購|完成|签署|簽署|投产|投產|出售|关闭|關閉)", re.I)
 _REPORTED_NUMBER = re.compile(r"[0-9０-９]")
 _PERIOD_LABEL = re.compile(
     r"\bFY\s*(?:19|20)\d{2}\b|(?:19|20)\d{2}\s*年(?:度)?|"
@@ -58,6 +61,11 @@ _PERIOD_LABEL = re.compile(
     re.I,
 )
 _HYPOTHETICAL = re.compile(r"\b(?:assume|assuming|forecast|projected|hypothetical|would|could|future|may reach|might reach)\b|假设|假設|预测|預測|预计|預計|未来|未來|若|如果", re.I)
+_MONITORING_ACTION = re.compile(
+    r"^(?:track|monitor|check|verify|obtain|compare|watch|review|seek)\b"
+    r"|^(?:按[^。；;]{0,28})?(?:跟踪|跟蹤|追踪|追蹤|核对|核對|核实|核實|取得|获取|獲取|观察|觀察|比较|比較|检查|檢查)",
+    re.I,
+)
 _ABSENT = object()
 
 
@@ -89,7 +97,7 @@ def _labelled_nonfactual_text(text: str, kind: str) -> bool:
 
 def _node_use(role: str) -> dict[str, Any]:
     return {"validation_state": "partial" if role == "analysis" else
-            "labelled" if role in {"assumption", "question", "methodology"} else "verified",
+            "labelled" if role in {"analysis_hypothesis", "assumption", "question", "methodology"} else "verified",
             "display_eligible": True, "calculation_eligible": role == "fact_table"}
 
 
@@ -222,6 +230,7 @@ def project_supported_sections(
     bind a section only via ``section``/``section_id`` or exact claim text, not
     merely because another section somewhere in the report was verified.
     """
+    local_research = local_research_proofs()
     rejected: list[dict[str, str]] = []
     pending: list[dict[str, str]] = []
     kept: list[str] = []
@@ -295,10 +304,10 @@ def project_supported_sections(
                     "evidence_ids": sorted(set(refs)), "role": role,
                     "validator_version": SECTION_PROOF_VERSION, "context_sha256": content_digest(context),
                     "depends_on": sorted(dependencies)}
-        assertions = list(current_assertions(str(value), refs, include_unreviewed=role == "analysis"))
+        assertions = list(current_assertions(str(value), refs, include_unreviewed=role in {"analysis", "analysis_hypothesis"}))
         if not assertions and isinstance(value, str):
             assertions = [item for sentence in independent_sentences(value)
-                          for item in current_assertions(sentence, refs, include_unreviewed=role == "analysis")]
+                          for item in current_assertions(sentence, refs, include_unreviewed=role in {"analysis", "analysis_hypothesis"})]
         if role == "verified_analysis" and assertions and all(item.get("role") == "source_quote" for item in assertions):
             role = "source_quote"
             identity["role"] = role
@@ -369,7 +378,7 @@ def project_supported_sections(
                           for field in ("text", "conclusion", "argument"))):
                 valid.append(deepcopy(claim))
                 assumptions.append(f"{path}[{index}]")
-            elif isinstance(claim, dict) and states.get(index) != "contradicted":
+            elif isinstance(claim, dict) and states.get(index) != "contradicted" and not local_research:
                 display_claim = deepcopy(claim)
                 for key in _REFERENCES:
                     if isinstance(display_claim.get(key), list):
@@ -538,6 +547,20 @@ def project_supported_sections(
                     else:
                         substantive = True
             if not substantive and not has_computed:
+                if local_research and valid_claim_references:
+                    linked = list(dict.fromkeys(ref for identifiers in valid_claim_references.values()
+                                                for ref in identifiers))
+                    findings = []
+                    for index, claim_id in enumerate(linked):
+                        claim = referenceable[claim_id]
+                        body = next((claim[field] for field in ("text", "conclusion", "argument")
+                                     if isinstance(claim.get(field), str) and claim[field].strip()), "")
+                        item = visit(body, f"{path}.body[{index}]", references([claim]), [claim])
+                        if item is not _ABSENT:
+                            findings.append(item)
+                    if findings:
+                        projected["body"] = findings
+                        return projected
                 if local_claims and "claims" in projected and any(
                         isinstance(claim.get(field), str) and claim[field].strip()
                         for claim in local_claims for field in ("text", "conclusion", "argument")):
@@ -567,7 +590,7 @@ def project_supported_sections(
                 assumptions.append(path)
                 accept(path, value, inherited, owned, "assumption")
                 return deepcopy(value)
-            if not factual and nonfactual and _labelled_nonfactual_text(text, nonfactual):
+            if not factual and nonfactual and nonfactual != "monitoring" and _labelled_nonfactual_text(text, nonfactual):
                 assumptions.append(path)
                 role = "question" if nonfactual in {"question", "unresolved"} else "methodology" if nonfactual in {"method", "methodology"} else "assumption"
                 accept(path, value, inherited, owned, role)
@@ -579,6 +602,13 @@ def project_supported_sections(
             inline = re.findall(r"(?:fact|filing|disclosure|table|observation):[A-Za-z0-9:._-]+", text)
             refs = list(dict.fromkeys([*refs, *(ref.rstrip('.,') for ref in inline
                 if ref.rstrip('.,') in available_evidence)]))
+            sentences = independent_sentences(text)
+            if (local_research and nonfactual == "monitoring" and not factual and sentences
+                    and all(_MONITORING_ACTION.search(sentence) and not _DEFINITE_EVENT.search(sentence)
+                            and not _HISTORICAL.search(sentence)
+                            for sentence in sentences)):
+                accept(path, value, refs, owned, "question")
+                return deepcopy(value)
             if not refs:
                 exact = [claim for claim in top_claims if text == str(
                     claim.get("text") or claim.get("conclusion") or claim.get("argument") or "").strip()]
@@ -608,12 +638,19 @@ def project_supported_sections(
             labelled_reasoning = bool(_HYPOTHETICAL.search(text) or re.search(
                 r"\b(?:because|therefore|suggests?|risk|implies?|may|might)\b|意味着|意味著|风险|風險|因此|有助于|有助於", text, re.I))
             can_present = not factual and (analysis_field or labelled_reasoning)
-            if support and support != "contradicted" and (support != "source_bound_analysis" or can_present):
+            if local_research and _DEFINITE_EVENT.search(text):
+                # An unsupported event remains a factual premise even in a
+                # field named summary or analysis. Individual source-proven
+                # sentences can still survive below.
+                can_present = False
+            if support and support != "contradicted" and (support != "source_bound_analysis"
+                    or can_present and (not local_research or len(sentences) <= 1)):
                 kept.append(path)
-                accept(path, value, refs, owned, "analysis" if support == "source_bound_analysis" else "verified_analysis")
+                role = ("analysis_hypothesis" if local_research else "analysis") if support == "source_bound_analysis" else "verified_analysis"
+                accept(path, value, refs, owned, role)
                 return deepcopy(value)
             if isinstance(value, str) and text:
-                parts = independent_sentences(text)
+                parts = sentences
                 if len(parts) > 1:
                     retained = []
                     partial = False
@@ -622,23 +659,31 @@ def project_supported_sections(
                         if supported == "contradicted":
                             reject(f"{path}#sentence[{index}]", "source_confirmed_assertion_conflict")
                             continue
-                        if supported and (supported != "source_bound_analysis" or can_present):
+                        sentence_can_present = can_present or (local_research and not factual
+                            and analysis_field and not _DEFINITE_EVENT.search(sentence))
+                        if supported and (supported != "source_bound_analysis" or sentence_can_present):
                             retained.append(sentence)
                             partial = partial or supported == "source_bound_analysis"
-                        else:
+                        elif not local_research:
                             retained.append(sentence)
                             partial = True
                             pending.append({"path": f"{path}#sentence[{index}]", "reason": "assertion_pending_verification"})
+                        else:
+                            reject(f"{path}#sentence[{index}]", "source_support_missing")
                     if retained:
                         # Join only complete, independently checked sentences;
                         # the original unsplit candidate remains in the journal.
                         body = "\n".join(retained)
                         kept.append(path)
-                        accept(path, body, refs, owned, "analysis" if partial else "verified_analysis")
+                        role = ("analysis_hypothesis" if local_research else "analysis") if partial else "verified_analysis"
+                        accept(path, body, refs, owned, role)
                         return body
                     if support == "contradicted":
                         return _ABSENT
             if text:
+                if local_research:
+                    reject(path, "source_support_missing")
+                    return _ABSENT
                 pending.append({"path": path, "reason": "assertion_pending_verification"})
                 mixed = _mixed_purpose_spans(value, nonfactual) if not factual and isinstance(value, str) else []
                 accept(path, value, refs, owned, "analysis",
@@ -653,11 +698,23 @@ def project_supported_sections(
     for key in section_keys:
         if key == "claims" or key not in report:
             continue
-        owned = [claim for claim in top_claims
-                 if claim.get("section") == key or claim.get("section_id") == key
-                 or isinstance(claim.get("section_ids"), list) and key in claim["section_ids"]]
-        nonfactual = "question" if key == "unresolved_questions" else "methodology" if key in {"evidence_and_methodology", "methodology"} else ""
-        item = visit(report[key], key, references(owned), owned, nonfactual)
+        def belongs(claim):
+            return isinstance(claim, dict) and (claim.get("section") == key or claim.get("section_id") == key
+                or isinstance(claim.get("section_ids"), list) and key in claim["section_ids"])
+        owned = [claim for claim in top_claims if belongs(claim)]
+        context_refs = references(owned)
+        raw_claims = report.get("claims")
+        if local_research and isinstance(raw_claims, list):
+            # Same-section claims locate originals for independent prose
+            # checks. Their wording and verdict are never transferred.
+            scoped = [claim for claim in raw_claims if belongs(claim)
+                      and isinstance(claim.get("evidence_ids"), list) and all(
+                          isinstance(ref, str) and ref in available_evidence for ref in claim["evidence_ids"])]
+            context_refs = list(dict.fromkeys([*context_refs, *source_references(scoped)]))
+        nonfactual = ("question" if key == "unresolved_questions"
+                      else "monitoring" if key == "leading_indicators"
+                      else "methodology" if key in {"evidence_and_methodology", "methodology"} else "")
+        item = visit(report[key], key, context_refs, owned, nonfactual)
         if item is not _ABSENT:
             safe[key] = item
     claims, deduplication = deduplicate_claims(

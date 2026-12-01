@@ -242,7 +242,10 @@ impl ModelCenter {
             if previous.is_none() && input.provider_id == "custom" && input.capability_profile.is_none() {
                 input.capability_profile = Some(CapabilityProfile::compatible_default(&protocol));
             }
-            if let Some(profile)=&input.capability_profile { profile.validate(&protocol)?; }
+            if let Some(profile)=&mut input.capability_profile {
+                profile.migrate_automatic_output_semantics();
+                profile.validate(&protocol)?;
+            }
             let profile_json = match &input.capability_profile {
                 Some(profile) => Some(serde_json::to_string(profile).map_err(|_| "Invalid capability profile")?),
                 None => previous.as_ref().and_then(|row| row.4.clone()),
@@ -805,10 +808,20 @@ impl ModelCenter {
             .unwrap_or(false);
         connection
             .query_row(
-                "SELECT m.configured_model_id, m.connection_id, m.model_id, m.alias, m.free_tier, m.enabled, m.capabilities_json, m.billing_class, m.free_source_url, m.free_verified_at, m.health_status, m.last_discovered_at, m.context_window_hint, m.temperature, m.timeout_seconds, m.configuration_version, c.enabled, c.provider_id, c.credential_ref, c.configuration_version, c.credential_version FROM configured_models m JOIN provider_connections c ON c.connection_id=m.connection_id WHERE m.configured_model_id=?1",
+                "SELECT m.configured_model_id, m.connection_id, m.model_id, m.alias, m.free_tier, m.enabled, m.capabilities_json, m.billing_class, m.free_source_url, m.free_verified_at, m.health_status, m.last_discovered_at, m.context_window_hint, m.temperature, m.timeout_seconds, m.configuration_version, c.enabled, c.provider_id, c.credential_ref, c.configuration_version, c.credential_version, c.endpoint, c.protocol, c.capability_profile FROM configured_models m JOIN provider_connections c ON c.connection_id=m.connection_id WHERE m.configured_model_id=?1",
                 [id],
                 |row| {
                     let capabilities: String = row.get(6)?;
+                    let model_id: String = row.get(2)?;
+                    let profile = decode_profile(row.get(23)?)?;
+                    let thinking_protocol = crate::connection_contract::thinking_levels(
+                        &provider_id, &row.get::<_, String>(21)?, &row.get::<_, String>(22)?,
+                        &model_id, profile.as_ref());
+                    let thinking_levels = match thinking_protocol {
+                        Some("deepseek_chat") => vec!["off", "low", "high", "max"],
+                        Some("openai_effort") => vec!["low", "medium", "high"],
+                        _ => vec![],
+                    };
                     let connection_enabled = row.get::<_, i64>(16)? != 0;
                     let checks = self.capability_checks(
                         connection,
@@ -820,7 +833,7 @@ impl ModelCenter {
                     Ok(ConfiguredModelSummary {
                         configured_model_id: row.get(0)?,
                         connection_id: row.get(1)?,
-                        model_id: row.get(2)?,
+                        model_id,
                         alias: row.get(3)?,
                         free_tier: row.get::<_, i64>(4)? != 0,
                         enabled: row.get::<_, i64>(5)? != 0,
@@ -837,6 +850,7 @@ impl ModelCenter {
                         connection_enabled,
                         credential_available,
                         capability_checks: checks,
+                        thinking_levels,
                     })
                 },
             )
@@ -913,13 +927,24 @@ fn validate_configured_model_id(value: &str) -> Result<(), String> {
 }
 
 fn decode_profile(value: Option<String>) -> rusqlite::Result<Option<CapabilityProfile>> {
-    value.map(|text| serde_json::from_str(&text).map_err(|error| rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(error)))).transpose()
+    value.map(|text| {
+        let mut profile = serde_json::from_str::<CapabilityProfile>(&text).map_err(|error|
+            rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(error)))?;
+        profile.migrate_automatic_output_semantics();
+        Ok(profile)
+    }).transpose()
 }
 fn profile_wire_equal(left:Option<&str>,right:Option<&str>) -> bool {
     match (left,right) {
         (None,None)=>true,
         (Some(left),Some(right))=>match (serde_json::from_str::<CapabilityProfile>(left),serde_json::from_str::<CapabilityProfile>(right)) {
-            (Ok(mut left),Ok(mut right))=>{left.source="legacy".into(); right.source="legacy".into(); left==right},
+            (Ok(mut left),Ok(mut right))=>{
+                left.migrate_automatic_output_semantics();
+                right.migrate_automatic_output_semantics();
+                left.source="legacy".into();
+                right.source="legacy".into();
+                left==right
+            },
             _=>false,
         },
         _=>false,
@@ -1137,6 +1162,7 @@ pub struct ConfiguredModelSummary {
     pub connection_enabled: bool,
     pub credential_available: bool,
     pub capability_checks: Vec<CapabilityCheckSummary>,
+    pub thinking_levels: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

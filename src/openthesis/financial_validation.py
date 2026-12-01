@@ -41,6 +41,7 @@ from .financial_gateway_proof import GATEWAY_FACT_VERSION, gateway_source_issue
 from .financial_cell_repair import cell_repair_issue
 from .financial_sources.amount_disclosures import DISCLOSURE_VERSION, disclosure_source_issue, explicit_money_disclosures
 from .financial_sources.note_disclosures import NOTE_DISCLOSURE_VERSIONS, note_source_issue
+from .financial_sources.product_disclosures import PRODUCT_DISCLOSURE_VERSION, product_disclosure_issue
 from .financial_sources.statement_periods import column_period_years
 
 _NUM = re.compile(r"(?:\(\s*[+-]?\d[\d,]*(?:\.\d+)?\s*\)|[+-]?\d[\d,]*(?:\.\d+)?)")
@@ -230,7 +231,7 @@ class FinancialValidator:
 
                 expected_kind = (
                     QuantityKind.RATIO
-                    if fact.concept in {"reported_roe", "reported_roe_excluding_nonrecurring"}
+                    if fact.concept in {"reported_roe", "reported_roe_excluding_nonrecurring", "segment_gross_margin"}
                     else QuantityKind.SHARES
                     if fact.concept == "shares_outstanding"
                     else QuantityKind.MONEY
@@ -311,7 +312,7 @@ class FinancialValidator:
                         return "normalization_period_column_mismatch"
                 if float(normalized) != float(fact.value):
                     return "normalized_amount_does_not_match_fact"
-                if fact.concept not in {"reported_roe", "reported_roe_excluding_nonrecurring"} and float(Decimal(lineage.scale)) != float(fact.unit_scale):
+                if lineage.quantity_kind != "ratio" and float(Decimal(lineage.scale)) != float(fact.unit_scale):
                     return "normalization_scale_does_not_match_fact"
                 for evidence_id in lineage.unit_evidence_ids:
                     ref = source_evidence_by_id.get(evidence_id)
@@ -384,11 +385,13 @@ class FinancialValidator:
         for fact in facts:
             if expected_company_id is not None and str(fact.company_cik or "").strip() != expected_company_id:
                 isolate(fact, "issuer_identity_mismatch")
+            issuer_ratio = (fact.concept in {"reported_roe", "reported_roe_excluding_nonrecurring"}
+                            and fact.unit == "ratio" and not fact.currency)
             fact_identity = (
                 fact.end_date,
                 (fact.fiscal_period or "FY").upper(),
                 fact.consolidated_scope or fact.scope or "unknown",
-                fact.currency or "",
+                expected_identity[-1] if issuer_ratio else fact.currency or "",
             )
             if fact_identity != expected_identity:
                 isolate(fact, "group_identity_inconsistent")
@@ -420,8 +423,11 @@ class FinancialValidator:
             inline_issue = inline_source_issue(fact, ref, source_evidence_by_id)
             if inline_issue:
                 isolate(fact, inline_issue)
-            if fact.dimensions and fact.parser_version != INLINE_PARSER_VERSION:
+            if fact.dimensions and fact.parser_version not in {INLINE_PARSER_VERSION, PRODUCT_DISCLOSURE_VERSION}:
                 isolate(fact, "dimension_source_proof_unsupported")
+            product_issue = product_disclosure_issue(fact, ref, source_evidence_by_id)
+            if product_issue:
+                isolate(fact, product_issue)
             structured_issue = companyfacts_source_issue(fact, ref)
             if structured_issue:
                 isolate(fact, structured_issue)

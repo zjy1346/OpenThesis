@@ -183,6 +183,10 @@ class FinancialPdfSource:
                 or not pdf_facts and not manifest_by_document[filing.document_id].period_end
             ) else ()
             diagnostics.extend(f"{filing.document_id}:{code}" for code in period_diagnostics)
+            observed_parent = any(ref.evidence_id.startswith("disclosed-optional:parent_net_income:") for ref in pdf_refs)
+            parent_missing = observed_parent and not any(fact.concept == "parent_net_income" for fact in pdf_facts)
+            optional_diagnostics = ("missing_disclosed_optional:parent_net_income:income_statement",) if parent_missing else ()
+            diagnostics.extend(f"{filing.document_id}:{code}" for code in optional_diagnostics)
             pdf_batch = CandidateBatch(
                 filing,
                 tuple(
@@ -190,7 +194,7 @@ class FinancialPdfSource:
                     for fact, ref in paired_pdf
                 ),
                 tuple(pdf_refs),
-                period_diagnostics,
+                (*period_diagnostics, *optional_diagnostics),
             )
             self._promote_observed_period_if_needed(
                 filing,

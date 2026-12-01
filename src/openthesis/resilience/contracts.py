@@ -1,6 +1,8 @@
 """I/O-free recovery contracts. Fingerprints never contain credentials."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 import hashlib
@@ -77,6 +79,8 @@ def candidate_document_json(value: Any, *, max_bytes: int = 64 * 1024 * 1024) ->
     """
 
     def contains_secret_field(item: Any, parent: str = "", *, typed_receipt_metadata: bool = False) -> bool:
+        if item is None or type(item) in {str, int, float, bool}:
+            return False
         if isinstance(item, Mapping):
             detached_receipt = getattr(item, "receipt", None)
             mirrored_receipt = item.get("_response_receipt")
@@ -89,7 +93,7 @@ def candidate_document_json(value: Any, *, max_bytes: int = 64 * 1024 * 1024) ->
                 and mirrored_receipt.get("schema") == "openthesis.model-response.v1"
                 and mirrored_receipt.get("response_received") is True)
             for key, nested in item.items():
-                normalized = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+                normalized = _normalized_candidate_field(str(key))
                 if normalized in _USAGE_TOKEN_COUNT_FIELDS | _RECEIPT_TOKEN_COUNT_FIELDS or (parent == "usage" and normalized == "tokens"):
                     if (normalized in _RECEIPT_TOKEN_COUNT_FIELDS
                             and not (typed_receipt_metadata or parent == "responsemeta")):
@@ -129,6 +133,16 @@ def candidate_document_json(value: Any, *, max_bytes: int = 64 * 1024 * 1024) ->
     return encoded
 
 
+def _normalized_candidate_field(name: str) -> str:
+    return _cached_candidate_field(name) if len(name) <= 512 else re.sub(r"[^a-z0-9]", "", name.casefold())
+
+
+@lru_cache(maxsize=8192)
+def _cached_candidate_field(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
+
+
+@lru_cache(maxsize=4096)
 def sensitive_candidate_field(name: str) -> bool:
     """Recognise credential *fields*, not arbitrary business substrings.
 
@@ -136,14 +150,14 @@ def sensitive_candidate_field(name: str) -> bool:
     research. Explicit secret names and qualified secret fields remain barred.
     This is a storage guard, not a general purpose secret-value detector.
     """
-    normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
+    normalized = _normalized_candidate_field(name)
     if normalized in _SECRET_FIELD_NAMES:
         return True
     qualified = ("apikey", "apitoken", "accesstoken", "refreshtoken", "sessiontoken",
                  "clientsecret", "privatekey", "signedurl", "authorizationheader",
                  "bearertoken", "credentialvalue", "credentialsecret", "cookieheader",
                  "password", "secretkey", "credential", "secret", "authorization", "cookie", "bearer")
-    return any(normalized.endswith(marker) for marker in qualified)
+    return normalized.endswith(qualified)
 
 
 def candidate_fingerprint(payload: Mapping[str, Any], artifact_ids: tuple[str, ...] | list[str],

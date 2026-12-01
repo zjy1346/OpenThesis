@@ -112,7 +112,9 @@ export function HistoryView({ runs, language, copy, onRefresh, onSelect, onDelet
       </header>
       {runs.length === 0 ? <div className="history-empty">{copy.noHistory}</div> : (
         <div className="history-grid">
-          {runs.map((run) => (
+          {runs.map((run) => {
+            const status = run.status === "completed" && run.report_readiness?.complete === false ? "partial" : run.status;
+            return (
             <article className="history-card" key={run.run_id}>
               <button className="history-card-open" type="button" onClick={() => void onSelect(run)}>
                 <span className="history-symbol">{run.ticker || "—"}</span>
@@ -122,14 +124,18 @@ export function HistoryView({ runs, language, copy, onRefresh, onSelect, onDelet
                   <small><CalendarDays size={13} />{new Date(run.started_at).toLocaleString(language)}</small>
                 </span>
               </button>
-              <span className="history-card-status" data-status={run.status}>{copy[run.status as keyof Pick<HistoryCopy, "running" | "queued" | "completed" | "cancelled" | "failed" | "partial">] ?? run.status}</span>
-              <span className="history-card-action">{copy.viewReport}<ArrowUpRight size={15} /></span>
+              <span className="history-card-status" data-status={status}>{copy[status as keyof Pick<HistoryCopy, "running" | "queued" | "completed" | "cancelled" | "failed" | "partial">] ?? status}</span>
+              <button className="history-card-action" type="button"
+                aria-label={`${copy.viewReport}: ${run.company_name}`} onClick={() => void onSelect(run)}>
+                {copy.viewReport}<ArrowUpRight size={15} />
+              </button>
               <button className="history-delete" type="button" aria-label={`${copy.deleteResearch}: ${run.company_name}`}
                 title={copy.deleteResearch} onClick={(event) => openDelete(run, event.currentTarget)}>
                 <Trash2 size={15} />
               </button>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
       {pendingDelete && (

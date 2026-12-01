@@ -5,10 +5,29 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from ..resilience.contracts import digest
+from .research_options import DELIVERY_GRAPH, DEPTH_GRAPHS
 
 SOURCE_ANALYSIS_STAGES = frozenset({
     "business-analyst", "source-industry-analysis", "source-risk-analysis",
 })
+
+OFFICIAL_RESEARCH_PACK = "official.long-term-fundamentals"
+COMPACT_OFFICIAL_GRAPH = "official-research-347-v1"
+COMPACT_CANDIDATE_INPUT = "official-347-source-bound-candidates"
+ACCEPTED_CONCLUSIONS_INPUT = "official-349-accepted-conclusions"
+COMPACT_LOCAL_HANDLER = "official-local-duty-projection"
+COMPACT_LOCAL_STAGES = {
+    "accounting-risk-analyst": "financial-analyst",
+    "source-industry-analysis": "business-analyst",
+    "growth-opportunities": "business-analyst",
+    "source-risk-analysis": "counter-analysis",
+    "forecast-scenarios": "counter-analysis",
+}
+
+
+def is_compact_official_run(run: Any) -> bool:
+    return (run.research_pack_id == OFFICIAL_RESEARCH_PACK
+            and run.research_configuration.get("official_graph") in DEPTH_GRAPHS | {COMPACT_OFFICIAL_GRAPH})
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,3 +219,32 @@ def standard_model_registry() -> StageRegistry:
             ("sourced_disclosures",) if spec.stage_id in qualitative else
             material if spec.stage_id in {"accounting-risk-analyst", "forecast-scenarios", "final-synthesis"} else ())
         for spec in specs)
+
+
+def compact_official_registry(graph_version: str = COMPACT_OFFICIAL_GRAPH, *, intensity: str = "standard") -> StageRegistry:
+    """Keep durable report duties distinct while sharing their model producer."""
+    legacy = standard_model_registry()
+    omitted = {"source-risk-analysis", "forecast-scenarios", "counter-analysis"} if intensity == "brief" else set()
+    specs = []
+    for spec in legacy.stages:
+        if spec.stage_id in omitted:
+            continue
+        dependencies = spec.depends_on
+        if spec.stage_id in COMPACT_LOCAL_STAGES:
+            dependencies = (COMPACT_LOCAL_STAGES[spec.stage_id],)
+        elif spec.stage_id == "counter-analysis":
+            dependencies = ("financial-analyst", "accounting-risk-analyst", "business-analyst",
+                            "source-industry-analysis", "growth-opportunities")
+        dependencies = tuple(stage for stage in dependencies if stage not in omitted)
+        capabilities = spec.required_capabilities
+        input_contracts = (*spec.input_contracts, COMPACT_CANDIDATE_INPUT)
+        if graph_version == DELIVERY_GRAPH and intensity != "brief":
+            capabilities = (*capabilities, "official_core_financials")
+        if graph_version == DELIVERY_GRAPH and spec.stage_id == "final-synthesis":
+            input_contracts = (*input_contracts, ACCEPTED_CONCLUSIONS_INPUT)
+            capabilities = (*capabilities, "accepted_stage_findings")
+        specs.append(replace(spec, version=graph_version, depends_on=dependencies,
+            required_capabilities=capabilities,
+            handler_id=COMPACT_LOCAL_HANDLER if spec.stage_id in COMPACT_LOCAL_STAGES else spec.handler_id,
+            optional_dependencies=dependencies, input_contracts=input_contracts))
+    return StageRegistry(specs)

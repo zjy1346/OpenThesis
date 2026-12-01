@@ -280,9 +280,22 @@ class CnInfoAdapter:
         normalized = normalize_company_query(query)
         if not normalized:
             raise ValueError("company query is required")
-        if re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", normalized, re.I):
-            normalized = normalized[:6]
+        expected_exchange: str | None = None
+        prefixed = re.fullmatch(r"(SH|SZ|BJ)(\d{6})", normalized, re.I)
+        suffixed = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ)", normalized, re.I)
+        if prefixed:
+            expected_exchange = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}[prefixed.group(1).upper()]
+            normalized = prefixed.group(2)
+        elif suffixed:
+            expected_exchange = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}[suffixed.group(2).upper()]
+            normalized = suffixed.group(1)
         rows = self._search_rows(normalized, limit)
+        if expected_exchange:
+            rows = [row for row in rows if row.get("exchange") == expected_exchange]
+        if not rows:
+            stripped = re.sub(r"^(?:S?\*?ST|退市)\s*", "", normalized, flags=re.I).strip()
+            if stripped and stripped != normalized:
+                rows = self._search_rows(stripped, limit)
         return [self._company(row) for row in rows[: max(1, limit)]]
 
     def list_financial_filings(self, company: Company, *, limit: int = 5) -> list[FilingDocument]:
@@ -490,6 +503,9 @@ class CnInfoAdapter:
             return None
         title = re.sub(r"<[^>]+>", "", str(item.get("announcementTitle", "")))
         if "摘要" in title or "summary" in title.casefold():
+            return None
+        from .filing_selection import is_cn_english_edition_title
+        if is_cn_english_edition_title(title):
             return None
         form_type, fiscal_period = _classify_report(title)
         if not form_type:

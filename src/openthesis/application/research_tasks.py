@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sqlite3
 import threading
+import time
 import uuid
 from typing import Callable
 
@@ -122,10 +124,37 @@ class ResearchTaskDispatcher:
             self._wake.clear()
             self._stop.clear()
 
+    @staticmethod
+    def _database_busy(error: sqlite3.OperationalError) -> bool:
+        code = getattr(error, "sqlite_errorcode", 0)
+        return code & 0xff in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+    def write_checkpoint(self, operation, *, release=False):
+        """Retry a transaction boundary while its current owner is still alive."""
+        delay = 0.05
+        while True:
+            try:
+                return operation()
+            except sqlite3.OperationalError as error:
+                if not self._database_busy(error):
+                    raise
+                if release:
+                    # Once claimed, shutdown still owes the owner-checked release.
+                    time.sleep(delay)
+                elif self._stop.wait(delay):
+                    raise
+                delay = min(delay * 2, 0.5)
+
     def _dispatch(self) -> None:
         while not self._stop.is_set():
             self._wake.clear()
-            record = self.storage.claim_next_research_job(self.owner)
+            try:
+                record = self.storage.claim_next_research_job(self.owner)
+            except sqlite3.OperationalError as error:
+                if not self._database_busy(error):
+                    raise
+                self._stop.wait(0.25)
+                continue
             if record is None:
                 pending = self.storage.list_research_jobs(limit=1, states=["queued"])
                 if pending["counts"]["queued"] and not pending["queue_paused"]:
@@ -142,7 +171,7 @@ class ResearchTaskDispatcher:
                 self.execute(record)
             except BaseException as error:
                 try:
-                    self.on_failure(record, error)
+                    self.write_checkpoint(lambda: self.on_failure(record, error))
                 except Exception:
                     # A broken notification/projection for one task must not
                     # retain its slot forever or replay it. Preserve the row
@@ -152,11 +181,12 @@ class ResearchTaskDispatcher:
                         raise
                     snapshot.update(state="interrupted", blocked_reason="TASK_FINALIZATION_FAILED",
                                     error_code="TASK_FINALIZATION_FAILED", revision=snapshot.get("revision", 0) + 1)
-                    self.storage.save_research_job(snapshot)
+                    self.write_checkpoint(lambda: self.storage.save_research_job(snapshot))
             finally:
                 # A visible terminal checkpoint is not proof that its writer
                 # has returned. The durable owner stays until this finally.
-                self.storage.release_research_job(record["job_id"], self.owner)
+                self.write_checkpoint(lambda: self.storage.release_research_job(record["job_id"], self.owner),
+                                      release=True)
 
     def close(self, *, timeout: float = 10.0) -> bool:
         self._stop.set()

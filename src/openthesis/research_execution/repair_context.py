@@ -39,7 +39,7 @@ def _repair_context(prompt, fields):
     # Repairs are independent requests. Expand path aliases against this full
     # frozen input *before* selecting partitions, so a removed sibling cannot
     # strand references into a previous request or the relocated common core.
-    from .reference_aliases import _expand_request_paths
+    from .reference_aliases import _expand_request_paths, RequestReferenceError
     original = _expand_request_paths(original)
     context = deepcopy(original.get("research_context", {}))
     selected = {"risk_disclosures", "audit_disclosures", "other_disclosures"}
@@ -109,6 +109,10 @@ def _repair_context(prompt, fields):
     # another uncompressed copy of every admitted row in a tiny field patch.
     # The same lossless table contract applies to these independent requests.
     from .source_compiler import compact_record_table
+    raw_result = dict(result)
+    context = dict(context)
+    context["evidence_partitions"] = dict(context.get("evidence_partitions", {}))
+    result["research_context"] = context
     for key in ("accepted_facts", "repair_observations", "repair_catalog"):
         if key in context:
             context[key] = compact_record_table(context[key])
@@ -120,5 +124,18 @@ def _repair_context(prompt, fields):
     result = intern_request_values(result)
     # Validate the NEW request layout with the shared addressing semantics;
     # send its compact representation, not this local expanded audit graph.
-    _expand_request_paths(result)
+    try:
+        _expand_request_paths(result)
+    except RequestReferenceError as error:
+        if not error.kind.startswith("invalid_record_table"):
+            raise
+        # The source tree was already expanded and verified before selection.
+        # An optional presentation codec cannot make those originals unusable.
+        # Rebuild only this local request without tables, then revalidate;
+        # the caller still performs its ordinary physical/context planning.
+        result = intern_request_values(raw_result)
+        _expand_request_paths(result)
+        result["local_compilation_recovery"] = {
+            "schema": "lossless-record-recovery-v1", "same_frozen_source": True,
+            "representation": "original_records", "provider_called": False}
     return result

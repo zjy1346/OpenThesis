@@ -13,7 +13,9 @@ import json
 
 _HOST_AUDIT_FIELDS = frozenset({"normalization_lineage", "generation_id", "parser_version",
     "recognition_backend", "ingestion_backend", "classifier_version", "classification_rule_id",
-    "cache_key", "cache_hit", "worker_id", "checkpoint_id", "processing_elapsed_seconds"})
+    "cache_key", "cache_hit", "worker_id", "checkpoint_id", "processing_elapsed_seconds",
+    "source_bbox", "derived_version", "extraction_status", "provenance_status", "usage_status", "validation_status"})
+_METRIC_MONEY_META_KEEP = frozenset({"currency", "unit", "evidence_ids", "source_fact_ids"})
 _TOPICS = {
     "business-analyst": {"business_disclosures", "mda_disclosures", "risk_disclosures", "other_disclosures"},
     "accounting-risk-analyst": {"quantitative_facts", "business_disclosures", "mda_disclosures", "audit_disclosures", "risk_disclosures", "other_disclosures"},
@@ -104,6 +106,9 @@ def assigned_reading_view(routed, role, *, lane, readers=(), stages=(), required
     result["source_blocks"] = [_reading_record(row) for row in routed.get("source_blocks", ())
         if not isinstance(row, dict) or row.get("evidence_id", row.get("evidence_ref")) in retained]
     result["accepted_facts"] = [_reading_record(row) for row in result.get("accepted_facts", ())]
+    for metric_key in ("metrics", "latest_interim_metrics"):
+        if isinstance(result.get(metric_key), list):
+            result[metric_key] = [_reading_metric_row(row) for row in result[metric_key]]
     result["reading_packet"] = {"version": "assigned-original-readers-v2", "reader": role, "lane": lane,
         "assigned_evidence_ids": sorted(owned), "physically_included_evidence_ids": sorted(retained),
         "delegated_sources": [{"evidence_id": row["evidence_id"], "readers": row["readers"]}
@@ -111,6 +116,27 @@ def assigned_reading_view(routed, role, *, lane, readers=(), stages=(), required
         "unassigned_evidence_ids": manifest["unassigned_evidence_ids"],
         "completion_policy": manifest["completion_policy"]}
     return result
+
+
+def _reading_metric_row(row):
+    if not isinstance(row, dict):
+        return deepcopy(row)
+    projected = {}
+    for key, value in row.items():
+        if key == "comparison_bindings":
+            continue
+        if key == "money_metadata" and isinstance(value, dict):
+            slim_meta = {}
+            for concept, meta in value.items():
+                if isinstance(meta, dict):
+                    kept = {mk: deepcopy(mv) for mk, mv in meta.items()
+                            if mk in _METRIC_MONEY_META_KEEP and mv not in (None, "", [], {})}
+                    if kept:
+                        slim_meta[concept] = kept
+            projected[key] = slim_meta
+        else:
+            projected[key] = deepcopy(value)
+    return projected
 
 
 def _financial_or_source_record(record):
@@ -124,6 +150,30 @@ def _reading_record(record):
     # No recursive stripping of arbitrary professional analysis or of source
     # text. The complete normalization chain stays in the host ledger.
     return {key: deepcopy(value) for key, value in record.items() if key not in _HOST_AUDIT_FIELDS}
+
+
+def financial_reading_questions(partitions, supplements):
+    """Group complete originals by responsibility, preserving every source identity."""
+    questions = {
+        "statement_reconciliation": {},
+        "disclosures_and_counterevidence": {},
+    }
+    seen = {}
+    duplicates = 0
+    for topic, records in (*partitions.items(), ("comparison_and_linked_sources", supplements)):
+        for record in records:
+            identity = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if identity in seen:
+                duplicates += 1
+                if topic not in seen[identity]["topics"]:
+                    seen[identity]["topics"].append(topic)
+                continue
+            question = ("statement_reconciliation" if topic == "quantitative_facts"
+                        else "disclosures_and_counterevidence")
+            entry = {"topics": [topic], "source": record}
+            seen[identity] = entry
+            questions[question][identity] = entry
+    return {name: list(records.values()) for name, records in questions.items() if records}, duplicates
 
 
 def model_reading_view(routed, role, *, required_evidence_ids=()):
@@ -166,6 +216,9 @@ def model_reading_view(routed, role, *, required_evidence_ids=()):
     result["source_blocks"] = [_reading_record(item) for item in result.get("source_blocks", [])
                                if not isinstance(item, dict) or item.get("evidence_id") in included]
     result["accepted_facts"] = [_reading_record(item) for item in result.get("accepted_facts", [])]
+    for metric_key in ("metrics", "latest_interim_metrics"):
+        if isinstance(result.get(metric_key), list):
+            result[metric_key] = [_reading_metric_row(row) for row in result[metric_key]]
     result["reading_packet"] = {"version": "role-reading-view-v1", "reader": role,
         "host_audit_fields": sorted(_HOST_AUDIT_FIELDS), "delegated_sources": assignments,
         "unknown_topic_reader": role,

@@ -215,8 +215,13 @@ def _basis_proves_cny(proof, fact, evidence_by_id):
 
 def bound_money_unit(fact, refs, evidence_by_id):
     """Combine literal scale with independently replayed statutory currency."""
-    ordinary = tuple(ref for ref in refs if not ref.evidence_id.startswith("unit:statutory:"))
+    from .financial_sources.parallel_units import PREFIX, proves_parallel_currency
+    ordinary = tuple(ref for ref in refs if not ref.evidence_id.startswith(("unit:statutory:", PREFIX)))
     unit = combined_money_unit(ref.excerpt for ref in ordinary)
+    parallel = tuple(ref for ref in refs if ref.evidence_id.startswith(PREFIX))
+    if (not unit.currencies and unit.scale_explicit and unit.scales == frozenset({"1"})
+            and len(parallel) == 1 and proves_parallel_currency(parallel[0], fact)):
+        return LiteralMoneyUnit(frozenset({"CNY"}), unit.scales, True)
     proofs = tuple(ref for ref in refs if ref.evidence_id.startswith("unit:statutory:"))
     if not proofs:
         return unit

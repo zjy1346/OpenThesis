@@ -4,6 +4,17 @@ from copy import deepcopy
 from typing import Any
 
 
+def saved_review_available(artifact: dict[str, Any]) -> bool:
+    content = artifact.get("content") or {}
+    review = content.get("independent_review")
+    return (
+        isinstance(review, dict)
+        and review.get("state") in {"disabled", "pending"}
+        and review.get("eligible") is True
+        and content.get("mode") in {"synthesized", "synthesis-incomplete"}
+    )
+
+
 def resolve_report_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Fold immutable report overlays without rewriting qualitative artifacts."""
 

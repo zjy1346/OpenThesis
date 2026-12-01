@@ -10,8 +10,7 @@ from typing import Any
 
 from ..resilience.contracts import digest
 from ..research_response import ROOT_METADATA_FIELDS
-from .executor import dependency_findings
-from ..research_materials import intern_request_values
+from ..research_materials import intern_request_values, request_findings
 
 
 SECTIONS = frozenset({"executive_summary", "business_model", "financial_quality", "balance_sheet",
@@ -62,7 +61,7 @@ def _source(prior):
     # retains shared object identity, so this cannot recreate an exponential
     # tree merely to build an index over it.
     return _expand_request_paths({"prior_artifacts": intern_request_values(
-        dependency_findings(prior), path=("prior_artifacts",))})["prior_artifacts"]
+        request_findings(prior), path=("prior_artifacts",))})["prior_artifacts"]
 
 
 def reference_registry(prior):

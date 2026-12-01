@@ -224,6 +224,7 @@ export type ConnectionCapabilityProfile = {
   output_limit: number | null;
   allow_unbounded_output: boolean;
   upstream: "unknown" | "direct" | "proxy";
+  thinking_protocol?: "deepseek_chat" | "openai_effort" | null;
 };
 
 export type ConnectionTransportSettings = {
@@ -265,6 +266,7 @@ export type ConfiguredModelSummary = {
   temperature: number | null;
   timeout_seconds: number;
   configuration_version: number;
+  thinking_levels?: Array<Exclude<ResearchThinking, "auto">>;
   connection_enabled?: boolean;
   credential_available?: boolean;
   capability_checks?: {
@@ -389,7 +391,11 @@ export function visionFallbackSelectionFromPolicy(
   };
 }
 
+export type ResearchIntensity = "brief" | "standard" | "deep";
+export type ResearchThinking = "auto" | "off" | "low" | "medium" | "high" | "max";
+
 export type ResearchRequest = {
+  research_options?: { intensity: ResearchIntensity; thinking: ResearchThinking; independent_review: boolean };
   client_request_id?: string;
   allow_partial_research?: boolean;
   mode: "demo" | "company";
@@ -504,6 +510,8 @@ export type MarketSnapshotPreview = {
 };
 
 export type ResearchRunSummary = {
+  report_revision_id?: string;
+  report_readiness?: { state: string; complete: boolean; missing_stages: string[] };
   run_id: string;
   ticker: string;
   company_name: string;
@@ -570,6 +578,10 @@ export type FinancialDiagnostics = {
   company: Record<string, string> & { ticker?: string };
   financial_status: {
     state: string;
+    annual_state?: string;
+    interim_state?: string;
+    overall_state?: string;
+    interim_pending_periods?: string[];
     expected_periods: string[];
     available_periods: string[];
     missing_periods: string[];
@@ -603,6 +615,12 @@ export type FinancialDiagnostics = {
 
 export type ResearchReport = {
   run_id: string;
+  research_intensity?: ResearchIntensity;
+  can_review_saved?: boolean;
+  independent_review?: { state: "disabled" | "pending" | "completed" | "unknown";
+    reviewed_claims: number; contradictions: number; unresolved_claims?: number } | null;
+  reading_details?: string;
+  reading_body?: string;
   call_plan?: ModelCallPlan | null;
   report_contract_version?: string;
   report_revision_id?: string | null;
@@ -645,7 +663,12 @@ export type ResearchReport = {
     request_in_progress?: boolean;
     operations?: { code: string; stages: string[]; requires_provider: boolean;
       requires_confirmation: boolean; possible_duplicate_charge?: boolean }[];
+    actions?: { code: "revalidate_local" | "retry_generation" | "repair_sources" | "wait_remote" | "change_configuration";
+      stage_id: string; reason: string; expected_version: string; requires_provider: boolean; requires_confirmation: boolean }[];
+    stage_statuses?: Record<string, { stage_id: string; generation: number; generation_state: string;
+      verification_state: string; candidate_ref: string; error_code: string; input_digest: string }>;
   };
+  recovery_action_rejected?: { code: string; reason?: string; latest_plan_hash?: string };
   attempt_complete?: boolean;
   research_complete?: boolean;
   action_required?: boolean;
@@ -665,6 +688,10 @@ export type ResearchReport = {
   };
   financial_status?: {
     state: "complete" | "incomplete" | "warning" | "unavailable";
+    annual_state?: string;
+    interim_state?: string;
+    overall_state?: string;
+    interim_pending_periods?: string[];
     retryable: boolean;
     history_years: number;
     expected_periods: string[];
@@ -770,6 +797,8 @@ export type ModelCallStatus = {
   purpose?: string;
   diagnostics?: {
     input_bytes?: number | null;
+    thinking_requested?: ResearchThinking;
+    thinking_sent?: Exclude<ResearchThinking, "auto">;
     input_tokens_estimate?: number | null;
     token_counting_method?: string | null;
     tokenizer?: string | null;

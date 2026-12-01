@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "openthesis-desktop"
-version = "3.4.0"
+version = "3.4.9"
 dependencies = [
  "base64 0.22.1",
  "httpdate",
@@ -2411,6 +2411,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

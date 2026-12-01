@@ -18,14 +18,40 @@ _EVIDENCE_FIELDS = frozenset({
     "evidence_id", "evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids",
     "source_evidence_ids", "input_evidence_ids", "classification_evidence_ids",
     "evidence_ref", "required_evidence_ids", "source_id", "source_ids", "analysis_source_id",
+    "assigned_evidence_ids",
 })
 _FACT_FIELDS = frozenset({"fact_id", "fact_ids", "input_fact_ids", "accepted_fact_ref"})
-_REFERENCE_FIELDS = _EVIDENCE_FIELDS | _FACT_FIELDS
+_MIXED_FIELDS = frozenset({"inputs"})
+_REFERENCE_FIELDS = _EVIDENCE_FIELDS | _FACT_FIELDS | _MIXED_FIELDS
 _OPAQUE_FIELDS = frozenset({"text", "raw_text", "excerpt", "quote", "body", "analysis", "summary",
                             "expression", "formula", "source_text", "source_excerpt"})
 _ALIAS_PATTERN = re.compile(r"^@([EF])(\d+)$")
 _MAX_PATH_DEPTH = 32
 _HOST_BINDINGS = "host_source_references"
+
+def iter_citations(value):
+    """Typed citation occurrences in upstream findings, excluding prose."""
+    seen = set()
+    def walk(node, path):
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key in _REFERENCE_FIELDS:
+                    values = child if isinstance(child, list) else [child]
+                    for identity in values:
+                        # Mixed formula inputs can instead be named values or
+                        # numbers. Only actual typed IDs are citations.
+                        if isinstance(identity, str) and (key not in _MIXED_FIELDS
+                                or ":" in identity or _ALIAS_PATTERN.fullmatch(identity)):
+                            yield (*path, key), identity
+                if key not in _OPAQUE_FIELDS:
+                    yield from walk(child, (*path, key))
+        else:
+            for index, child in enumerate(node):
+                yield from walk(child, (*path, index))
+    yield from walk(value, ())
 
 
 def bind_response_record(record, receipt, bindings, input_digest):
@@ -100,6 +126,8 @@ def _aliases(context, stable):
         for record in evidence
         if isinstance(record, dict) and isinstance(record.get("evidence_id"), str) and record["evidence_id"]
     }
+    evidence_ids.update(row["evidence_id"] for series in context.get("admitted_financial_history", ())
+                        for row in series["periods"])
     fact_ids = {
         fact["fact_id"]
         for fact in facts
@@ -155,6 +183,10 @@ def _translate_scalar(value: Any, field: str, evidence: Mapping[str, str], facts
         aliases = evidence
     elif field in _FACT_FIELDS:
         aliases = facts
+    elif field in _MIXED_FIELDS:
+        # Calculation inputs admit either typed namespace. Translate only an
+        # exact known identity; expressions and prose remain opaque.
+        aliases = {**evidence, **facts}
     else:
         return value
     translated = aliases.get(value, value)
@@ -164,11 +196,11 @@ def _translate_scalar(value: Any, field: str, evidence: Mapping[str, str], facts
 def _translate_field(value: Any, field: str, evidence: Mapping[str, str], facts: Mapping[str, str], *, decoding: bool) -> Any:
     if isinstance(value, list):
         return [(_translate_scalar(item, field, evidence, facts, decoding=decoding)
-                 if isinstance(item, str) else deepcopy(item))
+                 if isinstance(item, str) else _transform(item, evidence, facts, decoding=decoding))
                 for item in value]
     if isinstance(value, str):
         return _translate_scalar(value, field, evidence, facts, decoding=decoding)
-    return deepcopy(value)
+    return _transform(value, evidence, facts, decoding=decoding)
 
 
 def _transform_table(value: dict[str, Any], evidence: Mapping[str, str], facts: Mapping[str, str], *, decoding: bool) -> dict[str, Any]:
@@ -434,6 +466,11 @@ def supplied_bindings(encoded_prompt: str | dict[str, Any], all_bindings: Mappin
     own non-null value and concept. Reader assignments, IDs in claims, and
     aliases alone grant nothing; this function does not change trust status.
     """
+    from .compiled_prompt import CompiledPrompt
+    if isinstance(encoded_prompt, CompiledPrompt):
+        validated = getattr(encoded_prompt, "verified_source_bindings", None)
+        if validated is not None and all(all_bindings.get(alias) == identity for alias, identity in validated):
+            return dict(validated)
     if isinstance(encoded_prompt, str):
         root = json.loads(encoded_prompt)
     elif isinstance(encoded_prompt, dict):
@@ -510,6 +547,12 @@ def supplied_bindings(encoded_prompt: str | dict[str, Any], all_bindings: Mappin
         collect_facts(lane)
     for lane in source_lanes:
         collect(lane)
+    # Complete admitted facts physically present in common_core/research_context
+    # also physically supply their canonical `fact:<fact_id>` evidence identity.
+    fact_originals = {fact_bindings[alias] for alias in complete_facts if alias in fact_bindings}
+    for ev_alias, ev_original in evidence_bindings.items():
+        if ev_original.startswith("fact:") and ev_original[5:] in fact_originals:
+            complete_evidence.add(ev_alias)
     supplied = {alias: all_bindings[alias] for alias in sorted(complete_evidence | complete_facts)
                 if alias in all_bindings}
     return supplied

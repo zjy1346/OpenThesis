@@ -31,6 +31,53 @@ ROLE_REQUIRED = {
     'research-synthesizer-repair': (),
 }
 
+def request_findings(value):
+    """Project durable upstream results before assigning any wire paths.
+
+    Preserve business values and named conclusions, including contradictory
+    and unverified findings. A checkpoint's per-leaf validation tree is not
+    part of the model input; carry only its additional stable evidence IDs.
+    The source compiler still has to provide those originals physically.
+    """
+    memo = {}
+    active = set()
+    local_fields = {"trusted_channels", "prior_artifacts", "raw_response", "prompt", "journal",
+                    "stage_system_metadata", "stage_response_diagnostics"}
+
+    def project(item):
+        if not isinstance(item, (dict, list, tuple)):
+            return item
+        marker = id(item)
+        if marker in active:
+            return {"synthesis_reference_error": "cyclic_object_graph"}
+        if marker in memo:
+            return memo[marker]
+        active.add(marker)
+        if isinstance(item, dict):
+            result = {key: project(item[key]) for key in sorted(item)
+                      if key not in local_fields and (not key.startswith("_") or key == "_verification_state")}
+            if type(item.get("_verified_claim_count")) is int:
+                result["_verified_claim_count"] = item["_verified_claim_count"]
+            audit = item.get("_section_validation")
+            nodes = audit.get("nodes") if isinstance(audit, dict) else None
+            if isinstance(nodes, list):
+                # Attach a supplemental source list to this finding, not the
+                # whole audit or mutable proof indices. Do not expose proof
+                # references from nodes explicitly ineligible for display.
+                evidence = result.get("source_evidence_ids", [])
+                extras = {ref for node in nodes if isinstance(node, dict) and node.get("display_eligible") is not False
+                          for refs in (node.get("evidence_ids"),) if isinstance(refs, list)
+                          for ref in refs if isinstance(ref, str) and ref}
+                if extras and isinstance(evidence, list):
+                    result["source_evidence_ids"] = list(dict.fromkeys([*evidence, *sorted(extras)]))
+        else:
+            result = [project(child) for child in item]
+        active.remove(marker)
+        memo[marker] = result
+        return result
+
+    return project(value)
+
 
 def intern_request_values(value, path=(), *, seen=None):
     """Share only byte-identical JSON subtrees at earlier in-request paths.
@@ -41,7 +88,15 @@ def intern_request_values(value, path=(), *, seen=None):
     """
     seen = {} if seen is None else seen
     shapes = {}
+    text_shapes = {}
+    key_sizes = {}
     active = set()
+
+    def key_size(key):
+        if key not in key_sizes:
+            key_sizes[key] = len(json.dumps(key, ensure_ascii=False).encode())
+        return key_sizes[key]
+
     def shape(item):
         # Hash bottom-up once per object. json.dumps(the whole subtree) at
         # every level expands a shared DAG exponentially before dedup starts.
@@ -55,7 +110,7 @@ def intern_request_values(value, path=(), *, seen=None):
             active.add(marker)
         if isinstance(item, dict):
             children = [(str(key), shape(child)) for key, child in sorted(item.items())]
-            size = 2 + sum(len(json.dumps(key, ensure_ascii=False).encode()) + 1 + child[1]
+            size = 2 + sum(key_size(key) + 1 + child[1]
                            for key, child in children) + max(0, len(children) - 1)
             token = ["object", [(key, child[0]) for key, child in children]]
         elif isinstance(item, list):
@@ -63,8 +118,13 @@ def intern_request_values(value, path=(), *, seen=None):
             size = 2 + sum(child[1] for child in children) + max(0, len(children) - 1)
             token = ["array", [child[0] for child in children]]
         else:
+            if isinstance(item, str) and item in text_shapes:
+                return text_shapes[item]
             encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-            return hashlib.sha256(encoded).hexdigest(), len(encoded)
+            result = hashlib.sha256(encoded).hexdigest(), len(encoded)
+            if isinstance(item, str):
+                text_shapes[item] = result
+            return result
         result = hashlib.sha256(json.dumps(token, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(), size
         active.remove(marker)
         shapes[marker] = result
@@ -82,6 +142,13 @@ def intern_request_values(value, path=(), *, seen=None):
                 return reference
         if share:
             seen[identity] = list(current)
+        if isinstance(item, dict) and item.get("record_table") == "columns-data-v1":
+            # Table headers/rows are codec syntax, not logical request paths.
+            # The resolver expands tables BEFORE following path references;
+            # interning columns/data would both break the grammar and point
+            # at paths that no longer exist after expansion. A whole table
+            # may be shared, but its encoded interior must stay atomic.
+            return deepcopy(item)
         if isinstance(item, dict):
             return {key: visit(child, (*current, key), eligible=not (key == "company" and len(current) == 1))
                 for key, child in item.items()}
@@ -102,7 +169,12 @@ def canonical_request_materials(materials: dict[str, Any], findings: dict[str, A
     registry: dict[str, Any] = deepcopy(compiled_sources[1]) if compiled_sources is not None else {}
     body_keys = {"raw_text", "excerpt", "source_text", "source_excerpt", "text", "quote"}
     body_counts: dict[str, int] = {}
+    counted = set()
     def count_bodies(value):
+        if isinstance(value, (dict, list, tuple)):
+            if id(value) in counted:
+                return
+            counted.add(id(value))
         if isinstance(value, dict):
             source = any(value.get(key) for key in ("evidence_id", "fact_id", "document_id", "source_block_id"))
             for key, child in value.items():
@@ -120,7 +192,11 @@ def canonical_request_materials(materials: dict[str, Any], findings: dict[str, A
     # The early source registry belongs solely to the frozen materials.
     # Newly produced findings cannot insert a hash before its stable prefix.
     findings_registry: dict[str, Any] = {}
+    transformed = {}
     def visit(value, *, source_lane=True):
+        identity_key = (id(value), source_lane)
+        if identity_key in transformed:
+            return transformed[identity_key]
         if isinstance(value, dict):
             if len(value) == 1 and next(iter(value)) in {"request_path_ref", "material_ref", "finding_ref"}:
                 return deepcopy(value)
@@ -145,9 +221,12 @@ def canonical_request_materials(materials: dict[str, Any], findings: dict[str, A
                         result[key] = {"finding_ref": dynamic_id}
                 else:
                     result[key] = visit(child, source_lane=source_lane)
+            transformed[identity_key] = result
             return result
         if isinstance(value, (list, tuple)):
-            return [visit(item, source_lane=source_lane) for item in value]
+            result = [visit(item, source_lane=source_lane) for item in value]
+            transformed[identity_key] = result
+            return result
         return deepcopy(value)
 
     context = deepcopy(compiled_sources[0]) if compiled_sources is not None else visit(materials)
@@ -155,32 +234,11 @@ def canonical_request_materials(materials: dict[str, Any], findings: dict[str, A
     # Legacy aliases for the same dossier cannot multiply entire stage trees.
     # Keep the public field shape, but make its local resolution explicit.
     seen_dependencies = {}
-    def alias(value, path):
-        if isinstance(value, dict):
-            if len(value) == 1 and next(iter(value)) in {"request_path_ref", "material_ref", "finding_ref"}:
-                return deepcopy(value)
-            result = {}
-            for key, child in value.items():
-                encoded = json.dumps(child, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                intern = bool(child) and isinstance(child, (dict, list, str)) and len(encoded.encode("utf-8")) > 128
-                reference = {"request_path_ref": seen_dependencies[encoded]} if intern and encoded in seen_dependencies else None
-                # An alias longer than its value is inflation, not lossless
-                # compression. Keep the complete value in that case.
-                if reference is not None and len(json.dumps(reference, separators=(",", ":")).encode()) + 8 < len(encoded.encode("utf-8")):
-                    result[key] = reference
-                else:
-                    if intern:
-                        seen_dependencies[encoded] = [*path, key]
-                    result[key] = alias(child, [*path, key])
-            return result
-        if isinstance(value, list):
-            return [alias(child, [*path, index]) for index, child in enumerate(value)]
-        return value
     if compiled_sources is None:
         late = {key: context.pop(key) for key in ("material_adequacy", "reading_packet") if key in context}
-        context = alias(context, ["research_context"])
+        context = intern_request_values(context, ("research_context",), seen=seen_dependencies)
         context.update(late)
-    dependency = alias(dependency, ["prior_artifacts"])
+    dependency = intern_request_values(dependency, ("prior_artifacts",), seen=seen_dependencies)
     if findings_registry:
         dependency["findings_registry"] = dict(sorted(findings_registry.items()))
     return context, dependency, dict(sorted(registry.items()))
@@ -308,16 +366,16 @@ def route_materials(context: dict[str, Any], agent_id: str) -> dict[str, Any]:
     required = ROLE_REQUIRED.get(agent_id, ())
     topic_gaps = [key for key in required if not partitions[key]]
     disclosed = any(usable_disclosure(item) for rows in partitions.values() for item in rows)
+    has_financial_data = bool(partitions['quantitative_facts'] or context.get('admitted_financial_history'))
     if agent_id == 'financial-analyst':
-        missing = [] if partitions['quantitative_facts'] or targeted_repairs else ['quantitative_facts']
+        missing = [] if has_financial_data or targeted_repairs else ['quantitative_facts']
     elif agent_id == 'accounting-risk-analyst':
-        missing = [] if partitions['quantitative_facts'] or disclosed or targeted_repairs else ['quantitative_facts', 'audit_disclosures']
+        missing = [] if has_financial_data or disclosed or targeted_repairs else ['quantitative_facts', 'audit_disclosures']
     elif required:
         missing = [] if disclosed else list(required)
     else:
         missing = []
-    if agent_id in {'research-synthesizer', 'research-synthesizer-repair', 'forecast-analyst'} and not any(
-            partitions[key] for key in ('quantitative_facts',)) and not disclosed:
+    if agent_id in {'research-synthesizer', 'research-synthesizer-repair', 'forecast-analyst'} and not has_financial_data and not disclosed:
         missing.append('quantitative_facts')
     priority = list(dict.fromkeys((*required, *partitions)))
     return {

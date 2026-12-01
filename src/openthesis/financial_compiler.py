@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
+import re
 from typing import Any, Iterable, Sequence
 
 from .domain import CURRENT_DERIVED_VERSION, Company, EvidenceRef, FilingDocument, FinancialFact
@@ -180,15 +181,18 @@ class FinancialFactCompiler:
             # currency lane so the validator rejects an omitted currency
             # instead of silently treating it as the issuer's currency.
             monetary_statement_fact = (
-                fact.concept != "reported_roe"
+                fact.concept not in {"reported_roe", "reported_roe_excluding_nonrecurring"}
                 and fact.statement in {"income_statement", "balance_sheet", "cash_flow"}
             )
+            issuer_ratio = (fact.concept in {"reported_roe", "reported_roe_excluding_nonrecurring"}
+                            and fact.unit == "ratio" and not fact.currency)
             identity = (
                 fact.accession_number,
                 fact.end_date,
                 (fact.fiscal_period or "FY").upper(),
                 fact.consolidated_scope or fact.scope or "unknown",
-                fact.currency or (subject.reporting_currency if monetary_statement_fact else ""),
+                fact.currency or (target_currency if issuer_ratio else
+                                  subject.reporting_currency if monetary_statement_fact else ""),
             )
             grouped.setdefault(identity, []).append(item)
 
@@ -923,6 +927,10 @@ class FinancialFactCompiler:
                     continue
                 from .financial_comparatives import comparative_amounts_agree
                 if comparative_amounts_agree(comparative, historical):
+                    continue
+                if (comparative.revision == "restated" and re.search(
+                        r"经重述|經重述|重述后|重述後|经重列|經重列|调整后|調整後|\brestated\b",
+                        comparative.source_column or "", re.I)):
                     continue
                 conflict_key = (*key, comparative.accession_number)
                 if conflict_key in restatement_conflicts:

@@ -109,6 +109,9 @@ def normalize_stage_output(candidate: Any, contract: "ModelOutputContract | None
     """Lossless name/one-wrapper mapping; ambiguous targets remain candidates."""
     if not isinstance(candidate, dict):
         return candidate
+    from ..research_content_semantics import normalize_content_aliases
+    candidate = normalize_content_aliases(candidate,
+        preserve_fields=frozenset(field.name for field in contract.fields) if contract else frozenset())
     # Some received responses contain a stray punctuation-only JSON key such
     # as ': {' around an otherwise complete domain object. Unwrap only ONE
     # such container, never an unknown named extension or competing siblings.
@@ -350,8 +353,12 @@ def repairable_output(candidate: Any) -> bool:
 
 
 def repaired_output_valid(candidate: Any) -> bool:
+    meta = candidate.get("_response_meta", {}) if isinstance(candidate, dict) else {}
+    if not isinstance(meta, dict):
+        meta = {}
     return (isinstance(candidate, dict) and candidate.get("structured_output_valid") is True
             and candidate.get("_response_error") in (None, "")
+            and str(meta.get("finish_reason") or "").casefold() not in {"length", "max_tokens", "max_output_tokens"}
             and not response_refused(candidate))
 
 

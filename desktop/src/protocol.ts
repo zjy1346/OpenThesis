@@ -56,6 +56,7 @@ export const BACKEND_METHODS = [
   "research.retry_growth",
   "research.retry_stage",
   "research.revalidate_saved",
+  "research.review_saved",
   "research.retry_model_stages",
   "research.retry_financials",
   "research.refresh_financial_report",
@@ -113,6 +114,7 @@ export type BackendParams = {
   "research.retry_growth": { run_id: string; model: ModelSelection };
   "research.retry_stage": { run_id: string; target: string; model?: ModelSelection; plan_hash: string; confirm_new_attempt?: boolean };
   "research.revalidate_saved": { run_id: string };
+  "research.review_saved": { run_id: string };
   "research.retry_model_stages": { run_id: string; model?: ModelSelection; budget_only?: boolean };
   "research.call_history": { run_id: string; stage_id: string; after?: string; limit?: number };
   "research.extend_budget": { run_id: string; plan_digest: string; gap_ids: string[]; adaptive_choice?: "keep" | "remove" };
@@ -154,6 +156,7 @@ export type BackendResult = {
   "research.retry_growth": ResearchJob;
   "research.retry_stage": ResearchJob;
   "research.revalidate_saved": ResearchJob;
+  "research.review_saved": ResearchJob;
   "research.retry_model_stages": ResearchJob;
   "research.retry_financials": ResearchJob;
   "research.refresh_financial_report": ResearchJob;

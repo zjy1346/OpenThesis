@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from bisect import bisect_right
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from functools import lru_cache
 import re
 from typing import Any, Mapping, Sequence
 
@@ -33,6 +34,26 @@ _QUANTITY = re.compile(
     re.IGNORECASE,
 )
 _TYPOGRAPHY = str.maketrans("０１２３４５６７８９，．％－＋（）", "0123456789,.%-+()")
+_PAREN_NEG_RE = re.compile(r"(?<![\w])\((\d+(?:,\d{3})*(?:\.\d+)?)\)")
+_YEAR_PATTERNS = (
+    re.compile(r"(?<![A-Za-z0-9_])FY\s*(?P<year>(?:19|20|21)\d{2})(?!\d)(?!\s*(?:元|人民币|人民幣|美元|USD|RMB|CNY))", re.I),
+    re.compile(r"(?<!\d)(?P<year>(?:19|20|21)\d{2})(?:年度|财年|財年|会计年度|會計年度|年)", re.I),
+    re.compile(r"(?:(?:\bin|\bduring|\bfor|\byear|\bfiscal\s+year)\s*"
+               r"(?P<year>(?:19|20|21)\d{2})(?!\d)(?!-\d{2}-\d{2}))", re.I),
+)
+_BOUNDARY_RE = re.compile(r"[;；。!?]|,(?!\d)|\.(?=\s|$)")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T.*)?")
+_INTERIM_LABELS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(?P<year>(?:19|20|21)\d{2})\s*(?P<period>H[12]|Q[1-4])|(?P<before>H[12]|Q[1-4])\s*(?P<after>(?:19|20|21)\d{2}))(?![A-Za-z0-9_])",
+    re.I,
+)
+_CURRENCY_END_RE = re.compile(rf"(?:{_CURRENCY_PATTERN}|[$¥￥])$", re.I)
+_UNIT_START_RE = re.compile(rf"(?:{_CURRENCY_PATTERN}|元|[%％]|[亿億万萬千])", re.I)
+_NUMBER_RUN_RE = re.compile(r"(?<!\d)\.?\d[\d,.]*\d|(?<!\d)\d")
+_FISCAL_PREFIX_RE = re.compile(r"(?:\b(?:in|during|for|FY|year)|\bfiscal\s+year)\s*$", re.I)
+_YEAR_FIND_RE = re.compile(r"(?:19|20|21)\d{2}")
+_YEAR_1920_RE = re.compile(r"(?:19|20)\d{2}")
+_WS_RE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,34 +77,27 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
         if isinstance(identity, str) and identity.startswith(("fact:", "filing:", "disclosure:", "table:", "observation:")):
             normalized = re.sub(r"(?<![A-Za-z0-9:._-])" + re.escape(identity) + r"(?![A-Za-z0-9:_-])",
                 lambda match: " " * len(match.group()), normalized)
-    normalized = re.sub(r"(?<![\w])\((\d+(?:,\d{3})*(?:\.\d+)?)\)",
-                        r"-\1", normalized)
+    normalized = _PAREN_NEG_RE.sub(r"-\1", normalized)
     year_markers = []
     fiscal_year_spans = []
     # Unicode ``\b`` does not mark the boundary between ASCII digits and
     # Chinese characters: ``FY2025合并`` therefore used to leave 2025 for the
     # malformed-number scan. Match and retain the actual fiscal-year span so
     # only that identity token is exempted; nearby amounts remain checkable.
-    year_patterns = (
-        re.compile(r"(?<![A-Za-z0-9_])FY\s*(?P<year>(?:19|20|21)\d{2})(?!\d)(?!\s*(?:元|人民币|人民幣|美元|USD|RMB|CNY))", re.I),
-        re.compile(r"(?<!\d)(?P<year>(?:19|20|21)\d{2})(?:年度|财年|財年|会计年度|會計年度|年)", re.I),
-        re.compile(r"(?:(?:\bin|\bduring|\bfor|\byear|\bfiscal\s+year)\s*"
-                    r"(?P<year>(?:19|20|21)\d{2})(?!\d)(?!-\d{2}-\d{2}))", re.I),
-    )
-    for pattern in year_patterns:
+    for pattern in _YEAR_PATTERNS:
         for marker in pattern.finditer(normalized):
             year = marker.group("year")
             marker_span = (marker.start(), marker.end())
             year_span = marker.span("year")
             year_markers.append((*marker_span, year))
             fiscal_year_spans.append(year_span)
-    boundaries = [match.end() for match in re.finditer(r"[;；。!?]|,(?!\d)|\.(?=\s|$)", normalized)]
+    boundaries = [match.end() for match in _BOUNDARY_RE.finditer(normalized)]
     # Dates and fiscal labels are identities, not amounts. They may be
     # omitted from amount checks only when explicitly carried by a citation.
     dates = {str(record.get(key) or "") for record in records
              for key in ("start_date", "end_date", "filed_at", "period_end")}
     for date in sorted(dates, key=len, reverse=True):
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T.*)?", date):
+        if _DATE_RE.fullmatch(date):
             normalized = normalized.replace(date[:10], " " * 10)
     years = {str(record.get("fiscal_year")) for record in records if record.get("fiscal_year")}
     # Keep the original text/offsets intact. The recorded spans below prevent
@@ -91,14 +105,13 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
     # amount that happens to repeat the same four digits elsewhere.
     periods = {str(record.get("fiscal_period") or "") for record in records}
     pairs = {(str(record.get("fiscal_year") or str(record.get("end_date") or "")[:4]), str(record.get("fiscal_period") or "")) for record in records}
-    interim_labels = re.compile(r"(?<![A-Za-z0-9_])(?:(?P<year>(?:19|20|21)\d{2})\s*(?P<period>H[12]|Q[1-4])|(?P<before>H[12]|Q[1-4])\s*(?P<after>(?:19|20|21)\d{2}))(?![A-Za-z0-9_])", re.I)
-    for label in list(interim_labels.finditer(normalized)):
+    for label in list(_INTERIM_LABELS_RE.finditer(normalized)):
         year = label.group("year") or label.group("after")
         period = (label.group("period") or label.group("before")).upper()
         prefix = normalized[:label.start()].rstrip()
         suffix = normalized[label.end():].lstrip()
-        if ((year, period) not in pairs or re.search(rf"(?:{_CURRENCY_PATTERN}|[$¥￥])$", prefix, re.I)
-                or re.match(rf"(?:{_CURRENCY_PATTERN}|元|[%％]|[亿億万萬千])", suffix, re.I)):
+        if ((year, period) not in pairs or _CURRENCY_END_RE.search(prefix)
+                or _UNIT_START_RE.match(suffix)):
             continue
         year_markers.append((label.start(), label.end(), year))
         normalized = normalized[:label.start()] + " " * len(label.group()) + normalized[label.end():]
@@ -112,7 +125,7 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
     # A malformed number must not become two independently matching amounts.
     # Check that every numeric token is consumed in full, including a leading
     # decimal point. Dates/fiscal labels above are source-bound exceptions.
-    for run in re.finditer(r"(?<!\d)\.?\d[\d,.]*\d|(?<!\d)\d", normalized):
+    for run in _NUMBER_RUN_RE.finditer(normalized):
         if any(start <= run.start() and run.end() <= end for start, end in fiscal_year_spans):
             continue
         position = bisect_right(number_starts, run.start()) - 1
@@ -124,8 +137,7 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
         scale_name = (match.group("scale") or "").casefold()
         prefix_context = normalized[:match.start()].rstrip()
         suffix_context = normalized[match.end():].lstrip()
-        fiscal_label = suffix_context.startswith("年") or bool(re.search(
-            r"(?:\b(?:in|during|for|FY|year)|\bfiscal\s+year)\s*$", prefix_context, re.I))
+        fiscal_label = suffix_context.startswith("年") or bool(_FISCAL_PREFIX_RE.search(prefix_context))
         if not (prefix or suffix or scale_name) and raw in years and fiscal_label:
             continue
         currency = _CURRENCIES.get(prefix.casefold(), _CURRENCIES.get(suffix.casefold(), ""))
@@ -178,6 +190,44 @@ def written_percentage_matches(written: str, value: Any) -> bool:
                             len(written.partition(".")[2]), written), value)
 
 
+def _clause_skeleton(body: str) -> str:
+    return _WS_RE.sub(" ", _QUANTITY.sub(" <quantity> ", body.translate(_TYPOGRAPHY))).strip().casefold()
+
+
+@lru_cache(maxsize=4096)
+def _source_skeleton_and_years(source: str) -> tuple[frozenset[str], str]:
+    return frozenset(_YEAR_1920_RE.findall(source)), _clause_skeleton(source)
+
+
+@lru_cache(maxsize=4096)
+def _source_quantities(
+    source: str,
+    evidence_id: str,
+    start_date: str,
+    end_date: str,
+    filed_at: str,
+    period_end: str,
+    fiscal_year: str,
+    fiscal_period: str,
+) -> tuple[ProseQuantity, ...]:
+    record: dict[str, Any] = {}
+    if evidence_id:
+        record["evidence_id"] = evidence_id
+    if start_date:
+        record["start_date"] = start_date
+    if end_date:
+        record["end_date"] = end_date
+    if filed_at:
+        record["filed_at"] = filed_at
+    if period_end:
+        record["period_end"] = period_end
+    if fiscal_year:
+        record["fiscal_year"] = fiscal_year
+    if fiscal_period:
+        record["fiscal_period"] = fiscal_period
+    return _quantities(source, (record,))
+
+
 def disclosure_quantity_conflicted(text: str, records: Sequence[Mapping[str, Any]]) -> bool:
     """Prove a changed quantity in an otherwise identical cited disclosure.
 
@@ -186,21 +236,19 @@ def disclosure_quantity_conflicted(text: str, records: Sequence[Mapping[str, Any
     eligible version of that exact clause must disagree. Semantic paraphrases
     remain pending for the assertion verifier.
     """
-    def skeleton(body: str) -> str:
-        return re.sub(r"\s+", " ", _QUANTITY.sub(" <quantity> ", body.translate(_TYPOGRAPHY))).strip().casefold()
-
     if not _quantities(text, records):
         return False
     clauses = []
-    years = set(re.findall(r"(?:19|20)\d{2}", text))
+    years = frozenset(_YEAR_1920_RE.findall(text))
+    text_skeleton = _clause_skeleton(text)
     for record in records:
         if (record.get("kind") not in {"filing_text", "disclosure_text"}
                 or not record.get("document_id") or not record.get("company_cik")
                 or not record.get("end_date")):
             continue
         source = str(record.get("raw_text") or record.get("excerpt") or record.get("text") or "")
-        source_years = set(re.findall(r"(?:19|20)\d{2}", source))
-        if years != source_years or skeleton(text) != skeleton(source):
+        source_years, source_skeleton = _source_skeleton_and_years(source)
+        if years != source_years or text_skeleton != source_skeleton:
             continue
         clauses.append(record)
     identities = {(row.get("company_cik"), row.get("end_date"), row.get("fiscal_period")) for row in clauses}
@@ -246,7 +294,16 @@ def numeric_prose_supported(text: str, records: Sequence[Mapping[str, Any]], *, 
                     break
             elif str(record.get("kind", "")).casefold() in {"filing_text", "disclosure_text"} or str(record.get("evidence_id", "")).startswith("filing:"):
                 source = str(record.get("raw_text") or record.get("excerpt") or record.get("text") or "")
-                for original in _quantities(source, (record,)):
+                for original in _source_quantities(
+                    source,
+                    str(record.get("evidence_id") or ""),
+                    str(record.get("start_date") or ""),
+                    str(record.get("end_date") or ""),
+                    str(record.get("filed_at") or ""),
+                    str(record.get("period_end") or ""),
+                    str(record.get("fiscal_year") or ""),
+                    str(record.get("fiscal_period") or ""),
+                ):
                     if (quantity.kind == original.kind and quantity.currency == original.currency
                             and quantity.scale == original.scale and quantity.number == original.number
                             and (not quantity.fiscal_year or quantity.fiscal_year == original.fiscal_year

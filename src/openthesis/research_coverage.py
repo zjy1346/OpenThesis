@@ -16,7 +16,8 @@ from .research_section_validation import proven_content_nodes, is_structural_con
 from .financials import read_metric_period
 
 
-CONTRACT_VERSION = "openthesis.research-coverage.v5-local-retention"
+CONTRACT_VERSION = "openthesis.research-coverage.v6-content-blocks"
+READ_COMPATIBLE_VERSIONS = frozenset({CONTRACT_VERSION, "openthesis.research-coverage.v5-local-retention"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,18 +47,11 @@ OBLIGATIONS = (
     ResearchObligation("unresolved_questions", ("unresolved_questions",)),
     ResearchObligation("evidence_methodology", ("evidence_and_methodology",), "methodology"),
 )
-
-_METADATA_KEYS = frozenset({
-    "evidence_ids", "source_ids", "source_evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids",
-    "unknown_evidence_ids", "claim_id", "fact_id", "document_id", "source_id", "role", "kind",
-    "status", "confidence", "probability", "currency", "unit", "fiscal_year", "fiscal_period",
-    "end_date", "period_end", "page", "pages", "url", "source_url", "name", "title",
-    "complete", "verification", "verified", "evidence_count", "materiality", "applicability",
-    "method", "schema_version", "contract_version", "mode", "scenario_eligibility",
-    "claims", "claim_ids", "input_claim_ids", "type", "label", "severity", "as_of",
-    "supporting_evidence_count", "contradicting_evidence_count",
+BRIEF_OBLIGATIONS = frozenset({
+    "company_business_model", "historical_financial_performance", "growth_counterarguments",
+    "investment_thesis", "thesis_invalidation", "unresolved_questions",
 })
-_NON_ANALYSIS_ROLES = frozenset({"notice", "placeholder", "source", "unknown"})
+
 
 # Producers consume this SAME obligation catalogue as final completeness.
 # Required sources describe the question, never a blanket stage success gate.
@@ -95,34 +89,11 @@ def obligation_production_plan(role: str = "") -> list[dict[str, Any]]:
                            else "expand_official_disclosure_retrieval",
              "instructions": "Answer this question from supplied sources; preserve independently supported parts. Missing inputs are a local gap, not non-applicability."}
             for item in OBLIGATIONS if not role or _PRODUCERS[item.obligation_id][0] == role]
-_PLACEHOLDERS = frozenset({
-    "", "—", "-", "暂无", "暂无。", "暂无可显示内容。", "證據不足或尚未提供。",
-    "证据不足或尚未提供。", "当前研究阶段未返回可验证的此章节内容。",
-    "本研究階段未返回可驗證的此章節內容。", "insufficient evidence or not provided.",
-    "this section was not returned with verifiable content in the current research stage.",
-    "no displayable content.", "none.", "not available.",
-})
 
 
-def has_analysis(value: Any) -> bool:
-    """Text semantics with typed notice exclusion; metadata alone is not analysis."""
-    if isinstance(value, str):
-        text = re.sub(r"\s+", " ", re.sub(r"[`*_>#\[\](){}]", "", value)).strip().casefold()
-        if text in _PLACEHOLDERS:
-            return False
-        if text.startswith(("insufficient evidence or not provided", "this section was not returned with verifiable content",
-                            "当前研究阶段未返回可验证", "本研究階段未返回可驗證")):
-            return False
-        # Source identifiers cannot be a human-readable explanation.
-        return bool(text) and not re.fullmatch(r"(?:fact|filing|evidence|artifact|run|source|claim|document):[\w.:/-]+", text)
-    if isinstance(value, dict):
-        if str(value.get("role") or "").casefold() in _NON_ANALYSIS_ROLES:
-            return False
-        return any(has_analysis(child) for key, child in value.items()
-                   if not str(key).startswith("_") and str(key).casefold() not in _METADATA_KEYS)
-    if isinstance(value, (tuple, list)):
-        return any(has_analysis(item) for item in value)
-    return False
+def has_analysis(value: Any, *, claim=False) -> bool:
+    from .research_content_semantics import has_analysis as content_has_analysis
+    return content_has_analysis(value, claim=claim)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,10 +115,14 @@ class ResearchCoverage:
     @property
     def gaps(self) -> tuple[str, ...]:
         return tuple(item.obligation_id for item in self.obligations
-                     if item.state not in {"fulfilled", "not_applicable"})
+                     if item.state not in {"fulfilled", "not_applicable", "method_restricted"})
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "gaps": self.gaps}
+        return {**asdict(self), "gaps": self.gaps, "counts": {
+            "answered": sum(item.state == "fulfilled" for item in self.obligations),
+            "restricted": sum(item.state in {"method_restricted", "not_applicable"} for item in self.obligations),
+            "open": len(self.gaps),
+        }}
 
 
 def _path_value(report: Mapping[str, Any], path: str) -> Any:
@@ -175,16 +150,11 @@ def _references(value: Any) -> set[str]:
 
 
 def _unproven_analysis(value: Any, path: str, proven_paths: set[str]) -> bool:
-    if path in proven_paths:
-        return False
-    if isinstance(value, dict):
-        return any(_unproven_analysis(child, path + "." + key, proven_paths)
-                   for key, child in value.items() if not key.startswith("_")
-                   and key.casefold() not in _METADATA_KEYS)
-    if isinstance(value, (list, tuple)):
-        return any(_unproven_analysis(child, f"{path}[{index}]", proven_paths)
-                   for index, child in enumerate(value))
-    return has_analysis(value)
+    from .research_content_semantics import content_blocks, analysis_text
+    return any(block.role == "analysis" and analysis_text(block.body)
+        and not any(block.path == proof or block.path.startswith(proof + ".")
+            or block.path.startswith(proof + "[") for proof in proven_paths)
+        for block in content_blocks(value, path=path, include_claims=False))
 
 
 def _finite(value: Any) -> bool:
@@ -222,6 +192,28 @@ def _metric_matches_fact(metric: dict, concept: str, money: dict, record: dict) 
     return True
 
 
+def _verified_nonpositive_base(valuation, evidence_records) -> tuple[str, ...]:
+    intrinsic = valuation.get("intrinsic_analysis") if isinstance(valuation, Mapping) else None
+    if (not isinstance(intrinsic, Mapping) or intrinsic.get("reason") != "non_positive_annual_cash_flow"
+            or not _finite(intrinsic.get("base_free_cash_flow")) or intrinsic["base_free_cash_flow"] > 0):
+        return ()
+    source_ids = intrinsic.get("evidence_ids")
+    if not isinstance(source_ids, list) or len(source_ids) != 2:
+        return ()
+    records = [evidence_records.get(source_id, {}) for source_id in source_ids if isinstance(source_id, str)]
+    if len(records) != 2 or any(record.get("fiscal_period") != "FY"
+            or record.get("end_date") != intrinsic.get("period_end") for record in records):
+        return ()
+    inputs = {record.get("concept"): source_id for record, source_id in zip(records, source_ids)}
+    if set(inputs) != {"operating_cash_flow", "capital_expenditure"}:
+        return ()
+    from .research_calculations import prove_calculation
+    proof = prove_calculation({"kind": "calculation", "concept": "free_cash_flow",
+        "formula": "free_cash_flow", "inputs": inputs, "evidence_ids": source_ids,
+        "unit": intrinsic.get("currency"), "value": intrinsic["base_free_cash_flow"]}, records)
+    return tuple(source_ids) if proof.record else ()
+
+
 class ResearchCoverageContract:
     version = CONTRACT_VERSION
     obligations = OBLIGATIONS
@@ -229,7 +221,8 @@ class ResearchCoverageContract:
     def assess(self, report: Any, verification: Any, *, evidence_records: Mapping[str, dict],
                metrics: Sequence[dict] = (), valuation: Mapping[str, Any] | None = None,
                company: Mapping[str, Any] | None = None,
-               financial_period_coverage: Mapping[str, Any] | None = None) -> ResearchCoverage:
+               financial_period_coverage: Mapping[str, Any] | None = None,
+               intensity: str = "standard", allow_method_restrictions: bool = False) -> ResearchCoverage:
         value = report if isinstance(report, dict) else {}
         proof = verification if isinstance(verification, dict) else {}
         # Global counters describe the attempt, not each section's trust.
@@ -241,8 +234,18 @@ class ResearchCoverageContract:
                      if isinstance(record, dict) and record.get("kind") == "financial_fact"}
         fact_lookup = {str(record.get("fact_id")): key for key, record in evidence_records.items()
                        if key in financial and record.get("fact_id")}
+        restriction = _verified_nonpositive_base(valuation, evidence_records) if allow_method_restrictions else ()
         rows = []
         for requirement in self.obligations:
+            if intensity == "brief" and requirement.obligation_id not in BRIEF_OBLIGATIONS:
+                continue
+            if (restriction and requirement.source_kind in {"valuation", "sensitivity"}
+                    and valuation.get("status") not in {"ok", "extreme_assumption"}
+                    and (requirement.source_kind == "sensitivity"
+                         or valuation.get("status") == "insufficient_data")):
+                rows.append(ObligationCoverage(requirement.obligation_id, "method_restricted",
+                            requirement.paths[0], restriction, (), "non_positive_annual_cash_flow"))
+                continue
             if requirement.source_kind == "financial_history":
                 sources = set()
                 annual_revenues = set()
@@ -366,7 +369,7 @@ class ResearchCoverageContract:
             rows.append(ObligationCoverage(requirement.obligation_id, state, path,
                                           tuple(sorted(sources)), tuple(issues)))
         return ResearchCoverage(self.version,
-                                all(row.state in {"fulfilled", "not_applicable"} for row in rows), tuple(rows))
+                                all(row.state in {"fulfilled", "not_applicable", "method_restricted"} for row in rows), tuple(rows))
 
     @staticmethod
     def _scenario_cases(value: Any) -> set[str]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Protocol
 
 from ..domain import ResearchArtifact, ResearchRun
@@ -23,9 +23,20 @@ from .durable import DurableStageVerifier
 from .executor import (StageExecutionCancelled, StageExecutor, StageResult, StageValidation,
                        stage_generation_matches, stage_material_identities)
 from .model import SynthesisContextLimitError
-from .registry import SOURCE_ANALYSIS_STAGES, StageRegistry
+from .registry import (
+    COMPACT_LOCAL_HANDLER, COMPACT_LOCAL_STAGES,
+    SOURCE_ANALYSIS_STAGES, StageRegistry, is_compact_official_run,
+)
 from .request_planning import RoleRequestMaterials, plan_role_requests
 from .source_compiler import FrozenSourceContext, packet_dispatch_group, read_source_context
+
+
+def _local_validation_policy(bindings):
+    from ..research_content_semantics import VERSION
+    from ..research_assertions import VERSION as ASSERTION_VERSION
+    from ..research_section_validation import SECTION_PROOF_VERSION
+    return "local-verification-343-v3:" + recovery_digest([
+        bindings.verification_version, bindings.coverage_version, VERSION, ASSERTION_VERSION, SECTION_PROOF_VERSION])
 
 
 def _prepare_assertion_wave(workflow, journal, generations, validator, entries):
@@ -44,7 +55,7 @@ def _prepare_assertion_wave(workflow, journal, generations, validator, entries):
     wave_id = spec.stage_id + ":wave:" + recovery_digest(sorted(item[0].stage_id for item in entries))[:16]
     with workflow._bind_request_journal(journal), journal.bind(spec.stage_id, generations[spec.stage_id]):
         validate_with_assertions(collect, stage_id=wave_id, journal=journal,
-            model_executor=factory(), allow_network=True)
+            model_executor=factory(), allow_network=True, prepare_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +91,11 @@ def _save_stage_flow(workflow, run, result, sources, generation):
               AND purpose IN ('generation','material_coverage','section_delivery')""",
             (run.run_id, result.stage_id, generation)).fetchall()
     flow = stage_flow(result, sources, generation=generation, request_rows=rows)
+    from .stage_status import read_stage_statuses
+    status_payload = completed_checkpoint(result)
+    status_payload["generation"] = generation
+    flow["stage_status"] = read_stage_statuses([{"artifact_type": "stage-checkpoint",
+        "artifact_id": checkpoint_artifact_id(run.run_id, status_payload), "content": status_payload}])[result.stage_id].to_dict()
     coverage = result.candidate.get("_source_reading_coverage") if isinstance(result.candidate, dict) else None
     if isinstance(coverage, dict):
         flow["requested_materials"] = len(coverage.get("physically_supplied_evidence_ids", ()))
@@ -97,7 +113,23 @@ def _local_journal_candidates(journal, registry, saved, *, on_read_issues=None):
         on_read_issues(journal.candidate_read_issues)
     for spec in registry.stages:
         row = received.get(spec.stage_id)
-        if row is not None and spec.stage_id not in candidates:
+        if row is not None and spec.stage_id in candidates:
+            # Upgrade a historical checkpoint's formerly unhandled typed ID
+            # fields only with the EXACT received response's host bindings.
+            # Matching the entire business body prevents an old @E ordinal
+            # from borrowing a different request's source catalog. No proof
+            # flags survive this derivation; current local validation runs.
+            from ..research_response import response_parts
+            from .reference_aliases import decode_references
+            response = row["candidate"]
+            control = getattr(response, "receipt", {}).get("host_source_references", {})
+            bindings = dict(control.get("bindings", ()))
+            prior = candidates[spec.stage_id]
+            adapted = decode_references(prior.candidate, bindings)
+            if (adapted != prior.candidate and response_parts(adapted)[0] == response_parts(response)[0]):
+                candidates[spec.stage_id] = replace(prior, candidate=adapted, candidate_digest=recovery_digest(adapted),
+                    validation=StageValidation(False, state="needs_action"))
+        elif row is not None:
             body = row["candidate"]
             candidates[spec.stage_id] = StageResult(spec.stage_id, spec.identity, row["input_digest"],
                 body, StageValidation(False, state="needs_action"), recovery_digest(body),
@@ -352,12 +384,13 @@ def run_declarative_ot_workflow(
         return validate_with_assertions(lambda: validate_candidate(spec, candidate, frozen_inputs),
             stage_id=spec.stage_id, journal=request_journal)
 
-    saved = read_checkpoints(workflow.storage.get_artifacts(run.run_id), registry)
+    saved = read_checkpoints(workflow.storage.read_research_working_set(run.run_id), registry)
 
     executor = StageExecutor(
         {"model-analysis": produce}, {"research-evidence-v1": validate},
         checkpoint=completed_stage, candidate_checkpoint=persist_ot_candidate,
         candidate_verifier=DurableStageVerifier(workflow.storage, run.run_id, cancel_check=workflow.cancel_check,
+                                               validation_policy_version=_local_validation_policy(bindings),
                                                request_generations=request_generations),
         candidate_wave_preparer=lambda entries: _prepare_assertion_wave(workflow, request_journal,
             request_generations, validate_candidate, entries),
@@ -488,8 +521,14 @@ def execute_official_model_graph(
     resume_target: str = "model-stages",
     notify: Callable[[str, int], None] | None = None,
     stage_targets: tuple[str, ...] | None = None,
+    invalidated_override: tuple[str, ...] | None = None,
+    retain_upstream_locally: bool = False,
 ) -> tuple[dict[str, StageResult], ResearchPublicationSnapshot]:
     """Execute or continue the official graph from durable checkpoints."""
+    compact = is_compact_official_run(run)
+    from .research_options import depth_options
+    options = depth_options(run)
+    from .compact_official import focus_context, request_packet, split_candidate
     registry = workflow.stage_registry.bind_prompts(
         {
             spec.prompt_path: workflow.pack.prompt(spec.prompt_path)
@@ -508,6 +547,10 @@ def execute_official_model_graph(
     frozen_context = read_source_context(frozen_context_json)
     manifest = reading_manifest(route_materials(frozen_context, ""),
         readers=context.source_reader_roles, stages=base_ids)
+    if compact:
+        manifest["official_graph"] = run.research_configuration["official_graph"]
+    if options:
+        manifest["research_intensity"] = options["intensity"]
     workflow._save(run, "source-reading-manifest", workflow._report_text("原始材料阅读分工", "Frozen original reading assignments"), manifest,
         agent_id="host-source-compiler")
     aliases = {
@@ -515,6 +558,17 @@ def execute_official_model_graph(
         "synthesis": "final-synthesis",
     }
     target = aliases.get(resume_target, resume_target)
+    review_only = bool(options and target == "independent-review")
+    if compact:
+        target = COMPACT_LOCAL_STAGES.get(target, target)
+    # "Retry synthesis" authorizes the final role only. A reconstructed
+    # historical snapshot or a new local proof policy may change dependency
+    # identities; neither authorizes old producer calls or proof purchases.
+    local_prerequisites = (
+        tuple(spec.stage_id for spec in registry.stages if spec.stage_id != "final-synthesis")
+        if target == "final-synthesis" and retain_upstream_locally
+        else ()
+    )
     if target == "base-agents":
         invalidated = base_ids
     elif target in {"model-stages", ""}:
@@ -554,21 +608,65 @@ def execute_official_model_graph(
             *( ["company_identity"] if context.company.cik and context.company.ticker else []),
         ]),
     }
+    from .research_options import DELIVERY_GRAPH
+    if run.research_configuration.get("official_graph") == DELIVERY_GRAPH and options["intensity"] != "brief":
+        from ..financial_admission import official_core_admission
+        executable, _ = official_core_admission(context.facts)
+        if executable:
+            inputs["capabilities"] = sorted([*inputs["capabilities"], "official_core_financials"])
     # Source-independent business work must use source-independent ACTUAL
     # inputs, not merely a narrower cache digest over a larger prompt.
     source_inputs = _source_business_inputs(inputs, frozen_context_json, evidence)
     stage_inputs = {spec.stage_id: source_inputs if spec.stage_id in SOURCE_ANALYSIS_STAGES and not spec.depends_on else inputs
                     for spec in registry.stages}
+    if compact:
+        for spec in registry.stages:
+            scoped = focus_context(frozen_context_json, COMPACT_LOCAL_STAGES.get(spec.stage_id, spec.stage_id),
+                                   options=options)
+            stage_inputs[spec.stage_id] = {**inputs, "context_json": scoped,
+                                          **({"research_intensity": options["intensity"],
+                                              "requested_thinking": options["thinking"]} if options else {})}
     stage_material_digests = stage_material_identities(registry, inputs, stage_inputs)
     saved_artifacts = artifacts or []
     checkpoint_read = read_checkpoints(saved_artifacts, registry)
     previous = checkpoint_read.results
+    if (getattr(workflow, "manual_authorization_id", "").startswith("retry:") and stage_targets is None
+            and invalidated_override is None):
+        # First settle only the explicitly retried roots. Descendant heads and
+        # paid requests remain untouched until there is a new business result
+        # or a changed dependency gap, not merely a new attempt identity.
+        with workflow.storage.connect() as db:
+            roots = tuple(row[0] for row in db.execute(
+                "SELECT stage_id FROM model_retry_intents WHERE intent_id=? AND run_id=? ORDER BY stage_id",
+                (workflow.manual_authorization_id, run.run_id)))
+        if roots:
+            partial, publication = execute_official_model_graph(workflow, bindings, context, run,
+                saved_artifacts, publication=publication, resume_target=resume_target,
+                notify=notify, stage_targets=roots)
+            from .executor import dependency_findings
+            def dependency_version(result):
+                return recovery_digest({"body": dependency_findings(result.validation.trusted_output),
+                    "state": result.validation.state, "issues": sorted(result.validation.issues)}) if result else ""
+            changed = tuple(stage for stage in roots
+                if dependency_version(partial.get(stage)) != dependency_version(previous.get(stage)))
+            merged = {**previous, **partial}
+            descendants = tuple(stage for stage in registry.descendants(changed) if stage not in roots)
+            if not descendants:
+                return merged, publication
+            return execute_official_model_graph(workflow, bindings, context, run,
+                workflow.storage.read_research_working_set(run.run_id), publication=publication,
+                resume_target="model-stages", notify=notify, invalidated_override=descendants)
     legacy_material_digests = stage_material_identities(registry, inputs, stage_inputs, legacy=True) if previous else {}
     request_journal = workflow._new_request_journal(run)
+    if review_only:
+        request_journal.independent_review = True
     local_candidates = (_local_journal_candidates(request_journal, registry, checkpoint_read.revalidation_candidates,
         on_read_issues=lambda issues: workflow._save(run, "model-candidate-read-diagnostic", "Saved candidate integrity", {"issues": issues}, agent_id="local-revalidation"))
-        if getattr(workflow, "local_revalidation", False) or target in {"model-stages", ""}
+        if getattr(workflow, "local_revalidation", False) or target in {"model-stages", ""} or local_prerequisites
         else checkpoint_read.revalidation_candidates)
+    previous = {stage: local_candidates[stage] if stage in local_candidates and
+        local_candidates[stage].candidate_digest != result.candidate_digest else result
+        for stage, result in previous.items()}
     if target in {"model-stages", ""} and saved_artifacts:
         # Explicit continuation changes only missing/unverified stages and
         # their actual descendants. A replacement model is not permission to
@@ -578,10 +676,22 @@ def execute_official_model_graph(
             {"completed_verified", "completed_partial", "reused_verified"}))
     if getattr(workflow, "budget_gap_resume", False):
         invalidated = ()
+    if invalidated_override is not None:
+        invalidated = invalidated_override
     fingerprints, invalidated = stage_execution_plan(
         registry, previous, workflow.model_config.public_id, tuple(invalidated),
         scoped_resume=bool(invalidated) or bool(saved_artifacts), material_digest=stage_material_digests,
         legacy_material_digests=legacy_material_digests)
+    for stage_id in local_prerequisites:
+        prior = local_candidates.get(stage_id) or previous.get(stage_id)
+        if prior is not None and prior.execution_fingerprint:
+            fingerprints[stage_id] = prior.execution_fingerprint
+    if stage_targets is not None:
+        selected = set(stage_targets)
+        invalidated = tuple(stage for stage in invalidated if stage in selected)
+        for stage, result in previous.items():
+            if stage not in selected:
+                fingerprints[stage] = result.execution_fingerprint
     completed_base: set[str] = set()
 
     def progress(stage_id: str, state: str) -> None:
@@ -662,6 +772,9 @@ def execute_official_model_graph(
         }
 
     def request_materials(spec, frozen_inputs, dependencies):
+        if compact:
+            return request_packet(spec, frozen_inputs, dependencies, frozen_context_json, COMPACT_LOCAL_STAGES,
+                                  options=options)
         if spec.stage_id in base_ids:
             assignment = {"assigned_research_obligations": obligation_production_plan(spec.role)}
             if spec.stage_id == "source-industry-analysis":
@@ -701,6 +814,30 @@ def execute_official_model_graph(
 
     def produce_unbound(spec, frozen_inputs, dependencies):
         workflow._check_cancelled()
+        if compact:
+            if spec.stage_id in COMPACT_LOCAL_STAGES:
+                owner = COMPACT_LOCAL_STAGES[spec.stage_id]
+                candidate = dependencies.get(owner, {})
+                result = split_candidate(spec.stage_id, candidate)
+                return result or {"_response_error": "owner_content_unavailable",
+                                  "_provider_error_code": "STAGE_OWNER_DUTY_MISSING"}
+            packet = request_materials(spec, frozen_inputs, dependencies)
+            result = workflow._run_agent(packet.agent_id, spec.prompt_path, packet.context_json,
+                                         packet.prior_artifacts, output_schema=packet.output_schema)
+            if result.get("material_requests") and not result.get("_response_error"):
+                result = workflow._complete_material_questions(
+                    packet.agent_id, spec.prompt_path, packet.context_json, packet.prior_artifacts,
+                    result, run=run, compact_source=(frozen_context_json, spec.stage_id, options))
+            if spec.stage_id == "final-synthesis":
+                from .analysis_references import resolve_references
+                result = resolve_references(result, packet.prior_artifacts, assemble_existing=True)
+                upstream_claims = [split_candidate(key, value) for key, value in dependencies.items()
+                                   if key != "_dependency_gaps"]
+                from .compact_official import source_bound_candidate
+                known = set(frozen_inputs["available"])
+                upstream_claims = [source_bound_candidate(item, known) or {} for item in upstream_claims]
+                result["claims"] = bindings.collect_stage_claims(result, *upstream_claims)
+            return result
         if spec.stage_id != "final-synthesis":
             packet = request_materials(spec, frozen_inputs, dependencies)
             return workflow._run_agent_adaptive(packet.agent_id, spec.prompt_path,
@@ -737,25 +874,33 @@ def execute_official_model_graph(
             }
 
     compilation_errors = {}
-    default_material_digest = next(stage_material_digests[spec.stage_id]
-        for spec in registry.stages if stage_inputs[spec.stage_id] is inputs)
+    default_material_digest = next(iter(stage_material_digests.values()))
+    local_only = bool(getattr(workflow, "local_revalidation", False))
     request_generations = request_journal.prepare(
         registry, default_material_digest, invalidated, stage_configurations=fingerprints,
-        local_only=bool(getattr(workflow, "local_revalidation", False)), stage_material_digests=stage_material_digests,
-        planned_requests=plan_role_requests(workflow, registry, inputs, previous,
+        local_only=local_only, stage_material_digests=stage_material_digests,
+        retained_stage_ids=local_prerequisites,
+        planned_requests=[] if local_only else plan_role_requests(workflow, registry, inputs, previous,
             stage_inputs=stage_inputs, request_materials=request_materials, compilation_errors=compilation_errors,
+            local_stage_ids=COMPACT_LOCAL_STAGES if compact else (), combined_verification=compact,
+            plan_verification=request_journal.independent_review,
             reused_stage_ids=tuple(spec.stage_id for spec in registry.stages
-                if spec.stage_id not in invalidated and spec.stage_id in previous
-                and previous[spec.stage_id].validation.state in {"completed_verified", "reused_verified"}
+                if spec.stage_id in local_prerequisites or (spec.stage_id not in invalidated and spec.stage_id in previous
+                and previous[spec.stage_id].validation.state in {"completed_verified", "completed_partial", "reused_verified"}
                 and previous[spec.stage_id].stage_identity == spec.identity
                 and all(key in previous for key in spec.depends_on)
                 and stage_generation_matches(spec, stage_material_digests[spec.stage_id],
                     fingerprints[spec.stage_id], previous, previous, previous[spec.stage_id].input_digest,
-                    legacy_material_identity=legacy_material_digests.get(spec.stage_id)))))
+                    legacy_material_identity=legacy_material_digests.get(spec.stage_id))))))
     publication = workflow.storage.bind_research_publication_stages(publication, request_generations)
 
     def validate(spec, candidate, frozen_inputs):
-        candidate_copy = deepcopy(candidate)
+        candidate_copy = split_candidate(spec.stage_id, candidate) if compact else deepcopy(candidate)
+        corrections = []
+        if options:
+            from .local_corrections import local_corrections
+            candidate_copy, corrections = local_corrections(candidate_copy, frozen_inputs["evidence_records"],
+                                                             frozen_inputs["report_language"])
         if candidate_copy.get("_response_error"):
             # Transport/protocol failures are durable candidates for recovery,
             # not business findings. Keep their body in the candidate journal;
@@ -766,7 +911,8 @@ def execute_official_model_graph(
             return StageValidation(False, state="needs_action", issues=(code,),
                 record={"response_error_code": code,
                         "provider_retryable": candidate_copy.get("_provider_retryable") is True})
-        if spec.stage_id in base_ids or spec.stage_id == "counter-analysis":
+        if (spec.stage_id in base_ids or spec.stage_id == "counter-analysis" or compact
+                and spec.stage_id in {"accounting-risk-analyst", *SOURCE_ANALYSIS_STAGES}):
             verification = bindings.verify_agent_output(
                 candidate_copy,
                 set(frozen_inputs["available"]),
@@ -786,7 +932,7 @@ def execute_official_model_graph(
                 trusted,
                 state,
                 tuple(verification.get("issues", [])),
-                {"verification": verification},
+                {"verification": verification, "local_corrections": corrections},
             )
 
         if spec.stage_id == "growth-opportunities":
@@ -811,7 +957,7 @@ def execute_official_model_graph(
                 trusted,
                 state,
                 tuple(verification.get("issues", [])),
-                {"verification": verification, "normalized": normalized.output},
+                {"verification": verification, "normalized": normalized.output, "local_corrections": corrections},
             )
 
         if spec.stage_id == "final-synthesis":
@@ -835,6 +981,8 @@ def execute_official_model_graph(
                 frozen_inputs["report_language"],
                 frozen_inputs["evidence_records"],
                 coverage_context=context,
+                **({"intensity": options["intensity"]} if options else {}),
+                **({"allow_method_restrictions": True} if options and options.get("delivery") else {}),
             )
             verification["valuation_consistency"] = valuation_audit
             supported = verification.get("trusted_report", {})
@@ -846,7 +994,7 @@ def execute_official_model_graph(
                 supported if state in {"completed_verified", "completed_partial"} else {},
                 state,
                 tuple(verification.get("issues", [])),
-                {"verification": verification, "valuation_consistency": valuation_audit},
+                {"verification": verification, "valuation_consistency": valuation_audit, "local_corrections": corrections},
             )
 
         trusted, verification = bindings.gate_stage_output(
@@ -864,7 +1012,7 @@ def execute_official_model_graph(
             trusted,
             state,
             tuple(verification.get("issues", [])),
-            {"verification": verification},
+            {"verification": verification, "local_corrections": corrections},
         )
 
     compatibility_artifacts = {
@@ -899,7 +1047,14 @@ def execute_official_model_graph(
         nonlocal publication
         workflow._check_cancelled()
         spec = registry.get(result.stage_id)
+        previous_generation = next((item.get("content", {}).get("generation", 0) for item in reversed(saved_artifacts)
+            if item.get("artifact_type") == "stage-checkpoint" and item.get("title") == result.stage_id), None)
+        if previous.get(result.stage_id) == result and previous_generation == request_generations[result.stage_id]:
+            workflow._set_agent_state(spec.stage_id if spec.stage_id in SOURCE_ANALYSIS_STAGES else spec.role,
+                result.validation.state)
+            return  # same committed result, not a new compatibility/proof/report generation
         payload = json_checkpoint(completed_checkpoint(result))
+        payload["generation"] = request_generations[result.stage_id]
         # The durable verifier and executor publish the same immutable object.
         # A second artifact identity would duplicate proof/snapshot commits.
         workflow.storage.save_artifact(ResearchArtifact(
@@ -916,7 +1071,8 @@ def execute_official_model_graph(
             workflow._set_agent_state(spec.role, "waiting_retryable")
         record = result.validation.record
         verification = record.get("verification", record) if isinstance(record, dict) else {}
-        if result.stage_id in base_ids:
+        if result.stage_id in base_ids or (compact and result.stage_id in {
+                "accounting-risk-analyst", *SOURCE_ANALYSIS_STAGES}):
             workflow._save(
                 run,
                 "agent-analysis",
@@ -960,6 +1116,7 @@ def execute_official_model_graph(
                 workflow._report_text("研究阶段未完成", "Research stage incomplete"),
                 {
                     "stage": legacy_stage,
+                    "generation": request_generations[result.stage_id],
                     "agent_id": spec.role,
                     "outcome": "waiting_retryable" if retryable else "needs_action",
                     "error_code": code,
@@ -968,9 +1125,17 @@ def execute_official_model_graph(
                 },
                 agent_id="research-continuity",
             )
+        # A local-only operation already has a readable published report.
+        # Commit changed stage proofs now, then assemble once at graph finish;
+        # do not re-assemble/re-verify all old chapters after each reused role.
+        # Source-prefetch targets likewise cannot publish a full report here,
+        # and final-synthesis immediately publishes the full research-report.
+        if stage_targets is not None or getattr(workflow, "local_revalidation", False) or result.stage_id == "final-synthesis":
+            return
         from ..report_content import assemble_trusted_report_payload
         local_payload = assemble_trusted_report_payload(
-            workflow.storage.get_artifacts(run.run_id), run_id=run.run_id, input_digest=publication.input_digest)
+            workflow.storage.read_research_working_set(run.run_id, proof_only=True),
+            run_id=run.run_id, input_digest=publication.input_digest)
         if local_payload is not None and stage_targets is None:
             local_payload["research_coverage_contract"] = bindings.coverage_version
             local_report = workflow._artifact(run, "research-report",
@@ -996,15 +1161,36 @@ def execute_official_model_graph(
     produce_scoped = produce
 
     def produce(spec, frozen_inputs, dependencies):
-        if fingerprints[spec.stage_id] != workflow.model_config.public_id:
+        if spec.handler_id != COMPACT_LOCAL_HANDLER and fingerprints[spec.stage_id] != workflow.model_config.public_id:
             # Revalidation may reveal a changed dependency after planning.
             # Never charge a new provider under an old model/request identity.
             raise ProviderError("Stage configuration needs a fresh recovery plan",
                                 code="MODEL_STAGE_CONFIGURATION_REPLAN_REQUIRED")
         return produce_scoped(spec, frozen_inputs, dependencies)
 
+    deferred_assertions = {}
+
+    def prepare_wave(entries):
+        if options and not request_journal.independent_review:
+            return
+        if not compact:
+            _prepare_assertion_wave(workflow, request_journal, request_generations, validate_candidate, entries)
+            return
+        deferred_assertions.update({spec.stage_id: (spec, candidate, scoped)
+                                    for spec, candidate, scoped in entries})
+        if "final-synthesis" in deferred_assertions and not getattr(workflow, "local_revalidation", False):
+            for stage_id, result in previous.items():
+                if result.has_candidate and stage_id not in deferred_assertions:
+                    deferred_assertions[stage_id] = (registry.get(stage_id), result.candidate, stage_inputs[stage_id])
+            review_entries = [entry for entry in deferred_assertions.values()
+                              if not options or entry[0].stage_id in {"counter-analysis", "final-synthesis"}]
+            _prepare_assertion_wave(workflow, request_journal, request_generations, validate_candidate, review_entries)
+
+    verifier = DurableStageVerifier(workflow.storage, run.run_id, cancel_check=workflow.cancel_check,
+                                    validation_policy_version=_local_validation_policy(bindings),
+                                    request_generations=request_generations)
     executor = StageExecutor(
-        {"model-analysis": produce},
+        {"model-analysis": produce, COMPACT_LOCAL_HANDLER: produce},
         {
             "research-evidence-v1": validate,
             "growth-evidence-v1": validate,
@@ -1013,18 +1199,35 @@ def execute_official_model_graph(
         },
         checkpoint=persist_result,
         candidate_checkpoint=persist_candidate,
-        candidate_wave_preparer=lambda entries: _prepare_assertion_wave(workflow, request_journal,
-            request_generations, validate_candidate, entries),
+        candidate_wave_preparer=prepare_wave,
         # Assigned originals use independent lanes, even when two roles
         # belonged to the same older, unassigned prefix family.
         dispatch_group=lambda spec: spec.stage_id if not spec.depends_on else packet_dispatch_group(spec),
         timing_observer=request_journal.record_stage_timing,
-        candidate_verifier=DurableStageVerifier(workflow.storage, run.run_id, cancel_check=workflow.cancel_check,
-                                               request_generations=request_generations),
+        candidate_verifier=verifier,
+        local_handlers=frozenset({COMPACT_LOCAL_HANDLER}),
         cancel_check=workflow.cancel_check,
         progress=progress,
     )
     try:
+        if review_only:
+            entries = [(registry.get(stage), previous[stage].candidate, stage_inputs[stage])
+                       for stage in ("final-synthesis", "counter-analysis")
+                       if stage in previous and previous[stage].has_candidate]
+            if not any(spec.stage_id == "final-synthesis" for spec, _, _ in entries):
+                raise ValueError("RESEARCH_REVIEW_CANDIDATE_MISSING")
+            _prepare_assertion_wave(workflow, request_journal, request_generations, validate_candidate, entries)
+            refreshed = dict(previous)
+            for spec in registry.stages:
+                prior = previous.get(spec.stage_id)
+                if prior is None or not prior.has_candidate:
+                    continue
+                checked = verifier(spec, prior.input_digest, prior.candidate, prior.execution_fingerprint,
+                    lambda candidate: replace(prior, validation=validate(spec, candidate, stage_inputs[spec.stage_id])))
+                if checked != prior:
+                    persist_result(checked)
+                    refreshed[spec.stage_id] = checked
+            return refreshed, publication
         graph = executor.execute(
             registry,
             inputs,
@@ -1035,11 +1238,38 @@ def execute_official_model_graph(
             execution_fingerprints=fingerprints,
             propagate_invalidation=False,
             local_only=bool(getattr(workflow, "local_revalidation", False)),
+            local_stage_ids=local_prerequisites,
             revalidation_candidates=(local_candidates
-                if getattr(workflow, "local_revalidation", False) or target in {"model-stages", ""} else None),
+                if getattr(workflow, "local_revalidation", False) or target in {"model-stages", ""} or local_prerequisites else None),
             stage_inputs=stage_inputs,
             targets=stage_targets,
         )
+        if (compact and deferred_assertions and not getattr(workflow, "local_revalidation", False)
+                and (stage_targets is None or "final-synthesis" in deferred_assertions)):
+            if "final-synthesis" not in deferred_assertions:
+                # A failed synthesis must not prevent independent complete
+                # chapters from receiving the proofs they already earned.
+                review_entries = [entry for entry in deferred_assertions.values()
+                                  if not options or entry[0].stage_id == "counter-analysis"]
+                _prepare_assertion_wave(workflow, request_journal, request_generations, validate_candidate, review_entries)
+            for stage_id, result in graph.items():
+                if stage_id == "final-synthesis" or not result.has_candidate or (result.validation.passed and not options):
+                    continue
+                spec = registry.get(stage_id)
+
+                def verify_received(candidate):
+                    checked = validate(spec, candidate, stage_inputs[stage_id])
+                    if (candidate.get("_output_incomplete") or
+                            str(candidate.get("_response_meta", {}).get("finish_reason", "")).lower()
+                            in {"length", "max_tokens", "max_output_tokens"}):
+                        return result
+                    return replace(result, validation=checked, error_code="" if checked.passed else result.error_code)
+
+                refreshed = verifier(spec, result.input_digest, result.candidate, result.execution_fingerprint,
+                                     verify_received)
+                if refreshed != result:
+                    persist_result(refreshed)
+                    graph[stage_id] = refreshed
         return graph, publication
     except StageExecutionCancelled as exc:
         raise bindings.cancelled_error() from exc
