@@ -128,6 +128,17 @@ def focus_context(context_json, stage_id, required=(), *, options=None):
         selected_facts = [row for row in facts if row.get("fact_id") in required_facts
             or stage_id == "financial-analyst"
             or row.get("concept") in business_facts | {"net_income", "operating_cash_flow", "capital_expenditure"}]
+    if options and options.get("evidence_to_report"):
+        core_history = {"revenue", "cost_of_revenue", "net_income", "operating_cash_flow", "capital_expenditure"}
+        core_recent = core_history | {"assets", "liabilities", "equity", "total_equity", "operating_income",
+            "parent_net_income", "reported_roe", "inventory", "accounts_receivable", "accounts_payable",
+            "cash_and_equivalents", "short_term_debt", "long_term_debt", "goodwill", "share_repurchase",
+            "shareholder_dividends_paid", "finance_interest_income", "finance_interest_expense"}
+        selected_facts = [row for row in selected_facts if row.get("fact_id") in required_facts
+            or (stage_id == "financial-analyst" and not row.get("dimensions") and
+                (row.get("concept") in core_history or row.get("concept") in core_recent and
+                 row.get("fiscal_year") in selected_years))
+            or (stage_id != "financial-analyst" and not row.get("dimensions") and row.get("fiscal_year") in selected_years)]
     selected_fact_ids = {row.get("fact_id") for row in selected_facts}
     questions = TOPICS[stage_id]
     selections = {topic: [] for topic in questions}
@@ -230,6 +241,16 @@ def focus_context(context_json, stage_id, required=(), *, options=None):
             if not question["source_ids"]:
                 question["availability"] = "available_but_not_selected" if library_counts[topic] else "missing_in_library"
         scoped["research_depth"] = options["intensity"]
+        if options.get("evidence_to_report"):
+            # Send a fact series or an explicit source closure. Do not repeat
+            # per-metric proof records, rejected alternatives, and comparators.
+            excluded = {"money_metadata", "comparison_versions", "comparison_fact_ids", "comparison_bindings"}
+            for field in ("metrics", "interim_metrics", "latest_interim_metrics"):
+                if isinstance(scoped.get(field), (tuple, list)):
+                    scoped[field] = [{key: value for key, value in row.items() if key not in excluded}
+                                     for row in scoped[field] if isinstance(row, dict)]
+                elif isinstance(scoped.get(field), dict):
+                    scoped[field] = {key: value for key, value in scoped[field].items() if key not in excluded}
         if options.get("delivery") and explicit:
             sent = {row.get("evidence_id") for row in scoped["evidence"]}
             sent.update("fact:" + str(row["fact_id"]) for row in selected_facts if row.get("fact_id"))
@@ -315,6 +336,11 @@ def request_packet(spec, frozen_inputs, dependencies, full_context, local_stages
                 "Give each distinct judgment one claim ID, body, purpose, source references and "
                 "scope if needed. Link it from the corresponding section with claim_ids. "
                 "List monitoring actions separately from historical assertions.")
+        if options.get("evidence_to_report") and spec.stage_id in {"financial-analyst", "final-synthesis"}:
+            prior["research_depth_contract"]["cash_flow_explanation"] = (
+                "When earnings and cash flow diverge, seek the cash-flow reconciliation or management movement "
+                "explanation for the same period. Cite the specific line showing the driver. If none is supplied, "
+                "identify the specific working-capital or noncash reconciliation lines to check and label the cause unresolved.")
         if options["intensity"] == "deep":
             prior["research_depth_contract"]["follow_up"] = (
                 "Identify a disputed question capable of changing the thesis. If more original material can "

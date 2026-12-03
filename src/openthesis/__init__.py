@@ -1,4 +1,4 @@
 """OpenThesis application package."""
 
-__version__ = "3.4.9"
+__version__ = "3.5.0"
 

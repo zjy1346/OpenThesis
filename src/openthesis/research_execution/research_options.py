@@ -1,26 +1,45 @@
 """Frozen choices for the official research workflow."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
 DEPTH_GRAPH = "official-research-348-v1"
 DELIVERY_GRAPH = "official-research-349-v1"
-DEPTH_GRAPHS = frozenset({DEPTH_GRAPH, DELIVERY_GRAPH})
+EVIDENCE_GRAPH = "official-research-350-v1"
+DELIVERY_GRAPHS = frozenset({DELIVERY_GRAPH, EVIDENCE_GRAPH})
+DEPTH_GRAPHS = DELIVERY_GRAPHS | {DEPTH_GRAPH}
 INTENSITIES = ("brief", "standard", "deep")
 THINKING = ("auto", "off", "low", "medium", "high", "max")
+_FIELDS = {"intensity", "thinking", "independent_review"}
 
 
-def research_options(value: Any, *, official: bool) -> dict[str, Any]:
+class ResearchOptionsError(ValueError):
+    def __init__(self, field: str, *, unknown: bool = False):
+        self.field = field
+        self.code = "RESEARCH_OPTIONS_UNKNOWN_FIELD" if unknown else "RESEARCH_OPTIONS_INVALID_FIELD"
+        super().__init__(f"{self.code}: {field}")
+
+
+def research_options(value: Any, *, official: bool, strict: bool = False) -> dict[str, Any]:
     if value is None:
         value = {}
     if not isinstance(value, dict):
-        raise ValueError("invalid research options")
+        raise ResearchOptionsError("research_options")
+    if strict:
+        unknown = next((field for field in value if field not in _FIELDS), None)
+        if unknown is not None:
+            location = (f"research_options.{unknown}" if isinstance(unknown, str)
+                        and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,39}", unknown) else "research_options")
+            raise ResearchOptionsError(location, unknown=True)
     intensity = value.get("intensity", "standard")
     thinking = value.get("thinking", "auto")
     review = value.get("independent_review", False)
-    if intensity not in INTENSITIES or thinking not in THINKING or type(review) is not bool:
-        raise ValueError("invalid research options")
+    for field, valid in (("intensity", intensity in INTENSITIES), ("thinking", thinking in THINKING),
+                         ("independent_review", type(review) is bool)):
+        if not valid:
+            raise ResearchOptionsError(f"research_options.{field}")
     if not official:
         if intensity != "standard" or review or thinking != "auto":
             raise ValueError("custom research packs use their own research and review policy")
@@ -33,6 +52,8 @@ def depth_options(run: Any) -> dict[str, Any] | None:
     if config.get("official_graph") not in DEPTH_GRAPHS:
         return None
     options = research_options(config.get("research_options"), official=True)
-    if config["official_graph"] == DELIVERY_GRAPH:
+    if config["official_graph"] in DELIVERY_GRAPHS:
         options["delivery"] = True
+    if config["official_graph"] == EVIDENCE_GRAPH:
+        options["evidence_to_report"] = True
     return options

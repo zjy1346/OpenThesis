@@ -126,7 +126,8 @@ def _local_journal_candidates(journal, registry, saved, *, on_read_issues=None):
             bindings = dict(control.get("bindings", ()))
             prior = candidates[spec.stage_id]
             adapted = decode_references(prior.candidate, bindings)
-            if (adapted != prior.candidate and response_parts(adapted)[0] == response_parts(response)[0]):
+            if (prior.execution_fingerprint == row["configuration_fingerprint"]
+                    and adapted != prior.candidate and response_parts(adapted)[0] == response_parts(response)[0]):
                 candidates[spec.stage_id] = replace(prior, candidate=adapted, candidate_digest=recovery_digest(adapted),
                     validation=StageValidation(False, state="needs_action"))
         elif row is not None:
@@ -608,8 +609,8 @@ def execute_official_model_graph(
             *( ["company_identity"] if context.company.cik and context.company.ticker else []),
         ]),
     }
-    from .research_options import DELIVERY_GRAPH
-    if run.research_configuration.get("official_graph") == DELIVERY_GRAPH and options["intensity"] != "brief":
+    from .research_options import DELIVERY_GRAPHS
+    if run.research_configuration.get("official_graph") in DELIVERY_GRAPHS and options["intensity"] != "brief":
         from ..financial_admission import official_core_admission
         executable, _ = official_core_admission(context.facts)
         if executable:
@@ -663,6 +664,7 @@ def execute_official_model_graph(
     local_candidates = (_local_journal_candidates(request_journal, registry, checkpoint_read.revalidation_candidates,
         on_read_issues=lambda issues: workflow._save(run, "model-candidate-read-diagnostic", "Saved candidate integrity", {"issues": issues}, agent_id="local-revalidation"))
         if getattr(workflow, "local_revalidation", False) or target in {"model-stages", ""} or local_prerequisites
+            or bool(options and options.get("evidence_to_report"))
         else checkpoint_read.revalidation_candidates)
     previous = {stage: local_candidates[stage] if stage in local_candidates and
         local_candidates[stage].candidate_digest != result.candidate_digest else result

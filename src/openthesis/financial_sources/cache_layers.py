@@ -54,6 +54,10 @@ class ParseCacheRepository:
     def __init__(self, directory):
         self.directory = Path(directory) if directory is not None else None
 
+    def has_entry(self, key, source_identity):
+        return (self.directory is not None and ((self.directory / (key + ".json")).exists()
+                or bool(source_identity and (self.directory / "source-index" / (source_identity + ".json")).exists())))
+
     def load(self, key, source_identity=""):
         if self.directory is None:
             return None

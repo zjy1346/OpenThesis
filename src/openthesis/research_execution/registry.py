@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from ..resilience.contracts import digest
-from .research_options import DELIVERY_GRAPH, DEPTH_GRAPHS
+from .research_options import DELIVERY_GRAPHS, DEPTH_GRAPHS
 
 SOURCE_ANALYSIS_STAGES = frozenset({
     "business-analyst", "source-industry-analysis", "source-risk-analysis",
@@ -238,9 +238,9 @@ def compact_official_registry(graph_version: str = COMPACT_OFFICIAL_GRAPH, *, in
         dependencies = tuple(stage for stage in dependencies if stage not in omitted)
         capabilities = spec.required_capabilities
         input_contracts = (*spec.input_contracts, COMPACT_CANDIDATE_INPUT)
-        if graph_version == DELIVERY_GRAPH and intensity != "brief":
+        if graph_version in DELIVERY_GRAPHS and intensity != "brief":
             capabilities = (*capabilities, "official_core_financials")
-        if graph_version == DELIVERY_GRAPH and spec.stage_id == "final-synthesis":
+        if graph_version in DELIVERY_GRAPHS and spec.stage_id == "final-synthesis":
             input_contracts = (*input_contracts, ACCEPTED_CONCLUSIONS_INPUT)
             capabilities = (*capabilities, "accepted_stage_findings")
         specs.append(replace(spec, version=graph_version, depends_on=dependencies,

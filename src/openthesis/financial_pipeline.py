@@ -9,7 +9,7 @@ import json
 import time
 from typing import Any, Callable, Sequence
 
-from .domain import Company, EvidenceRef, FilingDocument, FinancialFact
+from .domain import CURRENT_DERIVED_VERSION, Company, EvidenceRef, FilingDocument, FinancialFact
 from .financial_contracts import (
     CandidateBatch, FactCandidate, FilingSource, FactExtractor, CompilationPolicy,
     FinancialDataset, FinancialSourceFailure, GapStageKind, ValidationStatus,
@@ -1096,6 +1096,11 @@ def _parser_execution_observations(snapshot, engine):
         for key in ("cache_reused", "catalog_cache_hit"):
             if type(raw.get(key)) is bool:
                 observation[key] = raw[key]
+        for key in ("source_search_state", "failure_stage", "root_error_code"):
+            if isinstance(raw.get(key), str) and raw[key]:
+                observation[key] = raw[key]
+        if isinstance(raw.get("candidate_pages"), list):
+            observation["candidate_pages"] = [page for page in raw["candidate_pages"] if type(page) is int and page > 0]
         if raw.get("parse_strategy") == "positioned-page-checkpoint":
             observation["parse_strategy"] = raw["parse_strategy"]
             # This execution strategy is implemented by the positioned PDF
@@ -1162,7 +1167,7 @@ def _publishable_accessions(
         "pdf_parse_cancelled", "pdf_file_missing", "pdf_file_unreadable",
         "pdf_candidate_pages_unavailable", "cache_hash_mismatch", "legacy_source_failed",
     )
-    admitted = {fact.accession_number for fact in view.facts}
+    admitted = {fact.accession_number for fact in financial_cache_facts(view, snapshot.filings)}
     publishable = []
     for filing in snapshot.filings:
         if filing.accession_number not in admitted:
@@ -1185,6 +1190,31 @@ def _publishable_accessions(
         if not failed:
             publishable.append(filing.accession_number)
     return tuple(sorted(set(publishable)))
+
+
+def financial_cache_facts(view: FinancialResearchView, filings: Sequence[FilingDocument]) -> tuple[FinancialFact, ...]:
+    """Retain verified interim originals while research selects its newest cohort."""
+    facts = {fact.fact_id: fact for fact in view.facts}
+    originals = {(filing.accession_number, filing.period_end, filing.fiscal_period)
+                 for filing in filings if filing.fiscal_period in {"Q1", "H1", "Q3"}}
+    if not originals:
+        return tuple(facts.values())
+    for group in view.canonical_dataset.validations:
+        if (group.identity[:3] not in originals or group.role == "comparator"
+                or group.identity[3:] != ("consolidated", view.reporting_currency)
+                or group.status not in {ValidationStatus.VERIFIED.value, ValidationStatus.READY_WITH_WARNINGS.value}):
+            continue
+        for fact in group.accepted:
+            if fact.parser_version.startswith("financial-ingestion-ast"):
+                from .financial_parser_compatibility import pdf_rules_compatible
+                if not pdf_rules_compatible(fact):
+                    continue
+            prior = facts.get(fact.fact_id)
+            if prior is None or prior.usage_status == "comparator":
+                facts[fact.fact_id] = replace(fact, usage_status="canonical_research",
+                    validation_status=ValidationStatus.VERIFIED.value, extraction_status="extracted",
+                    provenance_status="verified", derived_version=CURRENT_DERIVED_VERSION)
+    return tuple(facts.values())
 
 
 _INCREMENTAL_PAGE_FAILURE_CODES = frozenset({

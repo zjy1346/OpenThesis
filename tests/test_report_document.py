@@ -105,6 +105,33 @@ class ReportDocumentTests(unittest.TestCase):
             for item in document.delivery_diagnostics
         ))
 
+    def test_saved_provider_diagnostics_are_known_technical_fields(self) -> None:
+        document = assemble_report_document("run-provider-diagnostics", [{
+            "artifact_type": "synthesis-incomplete",
+            "content": {"provider_error_code": "PRIVATE-PROVIDER-CODE", "provider_retryable": True},
+        }], language="en")
+
+        self.assertNotIn("PRIVATE-PROVIDER-CODE", render_markdown(document))
+        self.assertFalse(any(item.code == "unknown_protocol_field" for item in document.delivery_diagnostics))
+
+    def test_saved_typed_fields_preserve_legacy_analysis_and_valuation_basis(self) -> None:
+        document = assemble_report_document("run-legacy-typed-fields", [{
+            "artifact_type": "research-report",
+            "content": {"report": {
+                "business_model": {"revenue_mix_and_channels": "直营占比继续上升。"},
+                "counterarguments": {"key_counterarguments": [{"title": "预收款回落", "detail": "financial-analyst 发现渠道回款放缓。"}]},
+                "implied_expectations": {"status": "ok", "base_fcf_period": "2025 FY",
+                    "cash_flow_basis": "FCFE proxy = operating cash flow - capital expenditure"},
+            }},
+        }], language="zh-CN")
+
+        rendered = render_markdown(document)
+        self.assertIn("直营占比继续上升", rendered)
+        self.assertIn("基础财务分析 发现渠道回款放缓", rendered)
+        self.assertNotIn("financial-analyst", rendered)
+        self.assertIn("股权自由现金流近似值＝经营现金流减资本开支", rendered)
+        self.assertFalse(any(item.code == "unknown_protocol_field" for item in document.delivery_diagnostics))
+
     def test_stage_payloads_survive_incomplete_synthesis_and_retry_cause_is_visible(self) -> None:
         artifacts = [
             {
@@ -315,7 +342,9 @@ class ReportDocumentTests(unittest.TestCase):
         self.assertEqual(len(document.sources[0].locators), 45)
         financial = next(section for section in document.sections if section.section_id == "financial-overview")
         sources = next(section for section in document.sections if section.section_id == "evidence-sources")
-        research_process = next(section for section in document.sections if section.section_id == "research-process")
+        self.assertNotIn("research-process", {section.section_id for section in document.sections})
+        technical = assemble_report_document("run-sources", _artifacts(), continuity={}, language="en", include_technical=True)
+        research_process = next(section for section in technical.sections if section.section_id == "research-process")
         self.assertEqual(len(financial.evidence_ids), 45)
         self.assertEqual(len(sources.evidence_ids), 45)
         self.assertTrue(sources.is_visible)

@@ -21,6 +21,7 @@ from .service import (
     _FinancialReportRefreshError,
 )
 from .application.reports import ReportReadError
+from .research_execution.research_options import ResearchOptionsError
 from .storage import StorageCorruptionError
 
 
@@ -58,6 +59,8 @@ class JsonLineServer:
             result = self.dispatch(request)
         except PreferenceValidationError:
             return _error(request_id, -32602, "invalid preferences")
+        except ResearchOptionsError as exc:
+            return _error(request_id, -32602, exc.code, data={"field": exc.field})
         except ServiceConfigurationError as exc:
             return _error(request_id, -32010, exc.code)
         except ReportReadError as exc:
@@ -74,7 +77,7 @@ class JsonLineServer:
         except (TypeError, ValueError) as exc:
             if str(exc) in {"RESEARCH_REQUEST_ID_CONFLICT", "RESEARCH_REQUEST_ID_INVALID",
                     "RESEARCH_TASK_REVISION_CONFLICT", "RESEARCH_TASK_NOT_REQUEUEABLE",
-                    "RESEARCH_RUN_HAS_ACTIVE_TASKS", "RESEARCH_TASKS_STILL_STOPPING",
+                    "RESEARCH_RUN_HAS_ACTIVE_TASKS", "RESEARCH_TASKS_STILL_STOPPING", "RESEARCH_REVIEW_UNAVAILABLE",
                     "VISION_TASK_APPROVAL_CONFLICT", "VISION_POLICY_CHANGED"}:
                 return _error(request_id, -32602, str(exc))
             return _error(request_id, -32602, "invalid parameters")
@@ -388,11 +391,11 @@ class MethodNotFoundError(LookupError):
     pass
 
 
-def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
+def _error(request_id: Any, code: int, message: str, *, data: dict | None = None) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
-        "error": {"code": code, "message": message},
+        "error": {"code": code, "message": message, **({"data": data} if data is not None else {})},
     }
 
 

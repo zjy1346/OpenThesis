@@ -445,16 +445,16 @@ def _semantic_nodes(value: Any, language: str, *, depth: int = 0, field: str | N
             if key == "evidence_count" and child == 0:
                 continue
             label = report_field_label(key, language)
-            if isinstance(child, dict):
-                nodes.append(ReportNode("heading", label, level=min(5, 3 + depth)))
-                nodes.extend(_semantic_nodes(child, language, depth=depth + 1, field=str(key)))
-            elif isinstance(child, (list, tuple)):
-                nodes.append(ReportNode("heading", label, level=min(5, 3 + depth)))
-                nodes.extend(_semantic_nodes(child, language, depth=depth + 1, field=str(key)))
+            generic = label in {"Other", "其他"}
+            if isinstance(child, (dict, list, tuple)):
+                nested = _semantic_nodes(child, language, depth=depth + 1, field=str(key))
+                if nested and not generic:
+                    nodes.append(ReportNode("heading", label, level=min(5, 3 + depth)))
+                nodes.extend(nested)
             else:
                 rendered = _scalar_text(child, str(key), language)
                 if rendered.strip():
-                    nodes.append(ReportNode("list_item", f"**{label}:** {rendered}"))
+                    nodes.append(ReportNode("list_item", rendered if generic else f"**{label}:** {rendered}"))
         return nodes
     if isinstance(value, (list, tuple)):
         from .report_projection import format_report_semantic_value
@@ -505,6 +505,7 @@ _NESTED_RENDER_FIELDS: dict[str, tuple[str, ...]] = {
     "financial_analysis": ("summary", "text", "body", "analysis", "conclusion", "risks", "strengths", "concerns", "unknowns"),
     "accounting_risk": ("summary", "text", "body", "analysis", "conclusion", "risks", "risk_flags", "unknowns"),
     "strongest_counterarguments": ("title", "text", "body", "argument", "counterargument", "severity", "confidence", "evidence_count"),
+    "key_counterarguments": ("title", "detail", "evidence_count"),
     "unsupported_assumptions": ("title", "text", "body", "assumption", "assumptions", "confidence"),
     "missing_evidence": ("title", "text", "body", "question", "description"),
     "claims": ("title", "text", "conclusion", "argument", "kind", "confidence"),
@@ -577,6 +578,8 @@ def _typed_section_nodes(section: str, value: Any, language: str) -> tuple[Repor
 
     def scalar_node(item: Any, field: str, depth: int) -> list[ReportNode]:
         if item is None or item == "":
+            return []
+        if field == "status" and section in {"implied_expectations", "valuation_and_sensitivity"}:
             return []
         if section == "source_risk_review" and field in {"body", "text", "summary"} and isinstance(item, str) and item.strip().casefold() == "acknowledged":
             return []
@@ -1430,6 +1433,50 @@ def _process_status_label(status: str, language: str) -> str:
     return label[0]
 
 
+def _financial_change_to_explain(content, evidence):
+    """Derive the opening comparison from the same accepted cells shown in the report."""
+    from .financial_comparatives import comparison_binding
+    from .research_calculations import prove_calculation
+
+    if metric_profile(content.get("company")) == "bank":
+        return None
+    accepted = {item["evidence_id"]: {**item, "fact_id": item["evidence_id"].removeprefix("fact:")}
+                for item in evidence if isinstance(item, dict) and item.get("kind") == "financial_fact"
+                and isinstance(item.get("evidence_id"), str) and item["evidence_id"].startswith("fact:")}
+    records = tuple(accepted.values())
+    for rows in (content.get("interim_metrics"), content.get("metrics")):
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for row in rows:
+            try:
+                period = read_metric_period(row)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if not period.period_end:
+                continue
+            metadata = row.get("money_metadata") or {}
+            changes, identifiers = [], []
+            for concept in ("net_income", "operating_cash_flow"):
+                entry = metadata.get(concept) or {}
+                current = "fact:" + str(entry.get("fact_id") or "")
+                if current not in accepted:
+                    break
+                comparison = comparison_binding(accepted[current], records)
+                prior = "fact:" + str(comparison.prior_fact_id or "")
+                if comparison.status != "available" or prior not in accepted:
+                    break
+                proof = prove_calculation({"concept": concept + "_growth", "formula": concept + "_growth", "unit": "ratio",
+                    "evidence_ids": [current, prior], "inputs": {"current": current, "previous": prior}},
+                    records, derive_value=True)
+                if not proof.record:
+                    break
+                changes.append(float(proof.record["value"]))
+                identifiers.extend((current, prior))
+            if len(changes) == 2 and changes[0] * changes[1] < 0:
+                return period.period_end, changes[0], changes[1], tuple(identifiers)
+    return None
+
+
 _REPORT_SECTION_KEYS = (
     "executive_summary", "claims", "business_model", "financial_quality",
     "balance_sheet", "competitive_position", "growth_opportunities",
@@ -1995,6 +2042,25 @@ def assemble_report_document(
                 break
         return " · ".join(labels)
 
+    def original_page_links(evidence_ids):
+        wanted = set(evidence_ids)
+        links = []
+        for source in sources:
+            if not source.url.startswith(("https://", "http://")):
+                continue
+            for evidence_id, locator in source.evidence_locations:
+                page = re.fullmatch(r"(?:page:\s*|p\.\s*|第\s*)([1-9]\d*)(?:\s*[页頁])?", locator or "", re.IGNORECASE)
+                if evidence_id not in wanted or not page:
+                    continue
+                label = (f"Original, page {page[1]}" if locale == EN else f"原頁第 {page[1]} 頁" if locale == ZH_HANT
+                         else f"原件第 {page[1]} 页")
+                link = f"[{label}]({source.url.split('#', 1)[0]}#page={page[1]})"
+                if link not in links:
+                    links.append(link)
+                if len(links) == 3:
+                    return " · ".join(links)
+        return " · ".join(links)
+
     try:
         readiness_value = readiness_for_report_artifact(
             final, safe_artifacts, run_status=str(run_status), trusted_nodes=trusted_nodes
@@ -2101,9 +2167,12 @@ def assemble_report_document(
         completeness: str = "unknown",
     ) -> None:
         nonlocal ordinal
-        ordinal += 1
         section_record = validation_record or validation_record_for_section(section_id)
         section_nodes = tuple(nodes)
+        if not any(node.kind not in {"heading", "confidence_heading"} and
+                   (node.text.strip() or node.rows) for node in section_nodes):
+            return
+        ordinal += 1
         if role:
             section_nodes = _apply_section_content_metadata(
                 section_nodes,
@@ -2154,7 +2223,14 @@ def assemble_report_document(
         ReportNode("paragraph", disclaimer),
     ]
     if identity.get("market"):
-        identity_nodes.append(ReportNode("paragraph", identity["market"]))
+        from .markets import market_profile
+        try:
+            profile = market_profile(identity["market"])
+            label = profile.label_en if locale == EN else profile.label_zh_hant if locale == ZH_HANT else profile.label_zh
+            identity_nodes.append(ReportNode("paragraph", label))
+        except ValueError:
+            if include_technical:
+                identity_nodes.append(ReportNode("paragraph", identity["market"]))
     add_section(
         "report-identity",
         brand_title,
@@ -2201,6 +2277,11 @@ def assemble_report_document(
             "尚未生成最终综合报告，以下保留已完成的研究阶段。"
         )
         status_nodes = [ReportNode("quote", message)]
+        mode = final_content.get("mode") if isinstance(final_content, dict) else ""
+        if mode == "deterministic-only":
+            status_nodes = [ReportNode("quote", "Configure a model and continue the research to add qualitative analysis."
+                if locale == EN else "請設定模型並繼續研究，以補充定性分析。" if locale == ZH_HANT else
+                "请配置模型并继续研究，以补充定性分析。")]
         if readiness.missing_stages:
             blocker_labels = {
                 "deterministic-financial-summary": ("financial evidence", "财务证据", "財務證據"),
@@ -2247,14 +2328,22 @@ def assemble_report_document(
                            for item in readiness.coverage.get("obligations", ()) if isinstance(item, dict)}
         state_labels = {
             "generated_unverified": ("已生成待核验", "已產生待核驗", "Generated, pending verification"),
+            "partially_answered": ("已有核验发现，仍需补证", "已有核驗發現，仍需補證", "Verified findings with open questions"),
             "missing_analysis": ("未生成", "未產生", "Not generated"),
             "missing_source_data": ("缺关键研究依据", "缺關鍵研究依據", "Key research inputs missing"),
             "missing_evidence": ("缺必要证据", "缺必要證據", "Necessary evidence missing"),
             "verification_failed": ("需局部核对", "需局部核對", "Local verification required"),
         }
-        gap_nodes = tuple(ReportNode("list_item", coverage_labels[item][position] + " · " +
-                                    state_labels.get(coverage_states.get(item), state_labels["missing_source_data"])[position])
-                          for item in readiness.coverage["gaps"] if item in coverage_labels)
+        from .report_readiness import section_has_substance
+        staged_sections = set(trusted_by_section) | {key for key, value in stage_fallbacks.items()
+                                                     if section_has_substance(key, value)}
+        from .research_coverage import OBLIGATIONS
+        displayed = {item.obligation_id for item in OBLIGATIONS
+                     if any(path.split(".")[0] in staged_sections for path in item.paths)}
+        gap_nodes = tuple(ReportNode("list_item", coverage_labels[item][position] + " · " + state_labels.get(
+            "generated_unverified" if item in displayed and coverage_states.get(item) == "missing_analysis"
+            else coverage_states.get(item), state_labels["missing_source_data"])[position])
+            for item in readiness.coverage["gaps"] if item in coverage_labels)
         if gap_nodes:
             add_section("research-coverage-gaps", "Remaining Research Obligations" if locale == EN
                         else "尚待完成的研究義務" if locale == ZH_HANT else "尚待完成的研究义务",
@@ -2279,11 +2368,6 @@ def assemble_report_document(
                 (ReportNode("quote", "Financial tables and deterministic metrics were refreshed without a model call. Qualitative research below is retained from the prior synthesis; regenerate synthesis if material figures changed." if locale == EN else "財務表格與確定性指標已在不呼叫模型的情況下更新；下方定性研究保留自原綜合結果，若關鍵數字發生變化，請重新生成綜合報告。" if locale == ZH_HANT else "财务表格与确定性指标已在不调用模型的情况下更新；下方定性研究保留自原综合结果，若关键数字发生变化，请重新生成综合报告。"),),
             )
         if mode == "staged-fallback":
-            add_section(
-                "staged-report-status",
-                "Staged Research Report" if locale == EN else "階段性研究報告" if locale == ZH_HANT else "阶段性研究报告",
-                (ReportNode("quote", "Final synthesis was incomplete. The content below preserves completed research stages and can be synthesized again." if locale == EN else "最終綜合未完整生成，以下內容保留已完成的研究階段，可重新嘗試綜合。" if locale == ZH_HANT else "最终综合未完整生成，以下内容保留已完成的研究阶段，可重新尝试综合。"),),
-            )
             from .reporting import staged_context_capacity_notice
             notice = staged_context_capacity_notice(final_content.get("report"), locale)
             if notice:
@@ -2291,15 +2375,23 @@ def assemble_report_document(
                     "context-capacity-status", notice["title"],
                     tuple(ReportNode("paragraph", notice[key]) for key in ("summary", "budget", "counting", "retry")),
                 )
-        if mode == "deterministic-only":
-            add_section(
-                "ai-research-status",
-                "AI Research Status" if locale == EN else "AI 研究狀態" if locale == ZH_HANT else "AI 研究状态",
-                (ReportNode("quote", "No model was configured, so qualitative research, growth opportunities, and long-term scenarios were not generated." if locale == EN else "未配置模型，因此沒有生成定性研究、增長機會和長期情境。" if locale == ZH_HANT else "未配置模型，因此没有生成定性研究、增长机会和长期情景。"),),
-            )
 
     if isinstance(financial, dict):
         content = financial.get("content") if isinstance(financial.get("content"), dict) else {}
+        signal = _financial_change_to_explain(content, evidence) if not include_technical and isinstance(evidence, list) else None
+        if signal is not None:
+            end, net_change, cash_change, identifiers = signal
+            links = original_page_links(identifiers)
+            net, cash = format_percent(net_change), format_percent(cash_change)
+            text = (f"Through {end}, net income changed {net} year over year and operating cash flow changed {cash}."
+                    if locale == EN else f"截至 {end}，淨利潤同比變動 {net}，經營現金流同比變動 {cash}。"
+                    if locale == ZH_HANT else f"截至 {end}，净利润同比变动 {net}，经营现金流同比变动 {cash}。")
+            follow = ("To establish the cause, reconcile net income to operating cash flow and check the receivables, inventories, and payables movements for the same period."
+                      if locale == EN else "要確認原因，請核對同期淨利潤調節至經營現金流的附註，以及應收、存貨與應付項目的變動。"
+                      if locale == ZH_HANT else "要确认原因，请核对同期净利润调节至经营现金流的附注，以及应收、存货与应付项目的变动。")
+            add_section("company-financial-change", "Key financial change" if locale == EN else "主要財務變化" if locale == ZH_HANT else "主要财务变化",
+                (ReportNode("paragraph", " ".join(filter(None, (text, links))), source_ids=identifiers), ReportNode("paragraph", follow)),
+                evidence_ids=identifiers)
         financial_title = (
             f"{company_name} Financial Overview" if locale == EN and company_name
             else f"{company_name} 財務概覽" if locale == ZH_HANT and company_name
@@ -2573,7 +2665,7 @@ def assemble_report_document(
                     if identity not in emitted_context:
                         emitted_context.add(identity)
                         proven_nodes.append(ReportNode("heading", str(context_label["text"]),
-                            role="notice", materiality="non_material"))
+                            level=3, role="notice", materiality="non_material"))
                 field = re.sub(r"\[\d+\]", "", unit["source_path"].split(".")[-1])
                 body = unit["body"]
                 # Retain the leaf's semantic field label (and original list
@@ -2670,8 +2762,6 @@ def assemble_report_document(
             }
         )
         if generated_placeholder and readiness.coverage is not None:
-            # Current reports collect absent obligations once above. Preserve
-            # legacy presentation, but never pile empty headings into 3.0.0.
             continue
         section_record = validation_record_for_section(key)
         role, source_ids, materiality_level, completeness = section_content_metadata(
@@ -2807,7 +2897,8 @@ def assemble_report_document(
             if item:
                 process_nodes.append(ReportNode("list_item",
                     f"{_artifact_title(item, locale)} · {'Preserved' if locale == EN else '已保留'}"))
-        add_section("research-process", process_title, process_nodes)
+        if include_technical:
+            add_section("research-process", process_title, process_nodes)
         method_title = "Methodology" if locale == EN else "方法說明" if locale == ZH_HANT else "方法说明"
         method = (
             "Financial values come from structured facts and deterministic calculations. Model-generated content distinguishes evidence, assumptions, and information gaps; the user makes the final investment judgment."
@@ -2966,7 +3057,7 @@ def assemble_report_document(
         if corrections:
             add_section("source-corrections", ("Source corrections", "來源更正", "来源更正")[loc],
                         corrections, is_substantive=False)
-        priority = {"independent-review-status": 0, "executive_summary": 1, "thesis": 2,
+        priority = {"company-financial-change": -1, "independent-review-status": 0, "executive_summary": 1, "thesis": 2,
                     "invalidation_conditions": 3, "review-corrections-impact": 4}
         blocks.sort(key=lambda section: priority.get(section.section_id, 5))
 

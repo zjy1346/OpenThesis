@@ -172,6 +172,12 @@ export type RecoveryStageTarget =
   | "forecast-scenarios"
   | "synthesis";
 
+export type RecoveryActionRejection = {
+  run_id: string;
+  recovery_plan: NonNullable<ResearchReport["recovery_plan"]>;
+  recovery_action_rejected: { code: string };
+};
+
 export type ProviderModelPreset = {
   model_id: string;
   alias: string;

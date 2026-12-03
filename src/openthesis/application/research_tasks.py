@@ -100,8 +100,7 @@ class ResearchTaskDispatcher:
         self._thread: threading.Thread | None = None
 
     def recover(self) -> dict:
-        live = {owner for owner in self.storage.research_queue_owners() if owner_may_be_alive(owner)}
-        return self.storage.recover_research_jobs(live)
+        return self.write_checkpoint(lambda: self.storage.recover_research_jobs(owner_is_live=owner_may_be_alive))
 
     def wake(self) -> None:
         with self._lock:
@@ -149,14 +148,14 @@ class ResearchTaskDispatcher:
         while not self._stop.is_set():
             self._wake.clear()
             try:
-                record = self.storage.claim_next_research_job(self.owner)
+                record = self.write_checkpoint(lambda: self.storage.claim_next_research_job(self.owner))
+                pending = (self.write_checkpoint(lambda: self.storage.list_research_jobs(limit=1, states=["queued"]))
+                           if record is None else None)
             except sqlite3.OperationalError as error:
                 if not self._database_busy(error):
                     raise
-                self._stop.wait(0.25)
-                continue
+                return  # A shutdown interrupted the busy retry before any claim.
             if record is None:
-                pending = self.storage.list_research_jobs(limit=1, states=["queued"])
                 if pending["counts"]["queued"] and not pending["queue_paused"]:
                     # Another live sidecar owns the slot. This is the only
                     # idle case needing a bounded cross-process claim poll.
@@ -176,12 +175,14 @@ class ResearchTaskDispatcher:
                     # A broken notification/projection for one task must not
                     # retain its slot forever or replay it. Preserve the row
                     # for explicit repair; other queued tasks can still run.
-                    snapshot = self.storage.get_research_job(record["job_id"])
-                    if snapshot is None:
-                        raise
-                    snapshot.update(state="interrupted", blocked_reason="TASK_FINALIZATION_FAILED",
-                                    error_code="TASK_FINALIZATION_FAILED", revision=snapshot.get("revision", 0) + 1)
-                    self.write_checkpoint(lambda: self.storage.save_research_job(snapshot))
+                    def save_interruption():
+                        snapshot = self.storage.get_research_job(record["job_id"])
+                        if snapshot is not None:
+                            snapshot.update(state="interrupted", blocked_reason="TASK_FINALIZATION_FAILED",
+                                            error_code="TASK_FINALIZATION_FAILED", revision=snapshot.get("revision", 0) + 1)
+                            self.storage.save_research_job(snapshot)
+
+                    self.write_checkpoint(save_interruption, release=True)
             finally:
                 # A visible terminal checkpoint is not proof that its writer
                 # has returned. The durable owner stays until this finally.

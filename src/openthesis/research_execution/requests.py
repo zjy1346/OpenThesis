@@ -546,12 +546,14 @@ class ModelRequestJournal:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute("""SELECT * FROM model_request_journal WHERE run_id=?
                 AND stage_id=? AND input_digest=? AND configuration_fingerprint=?
-                AND state IN ('candidate','late_candidate') AND response_received=1 ORDER BY updated_at DESC""",
-                (self.run_id, stage_id, request.input_digest, configuration)).fetchall()
+                AND (state IN ('candidate','late_candidate','local_processing_failed') OR
+                    state='running' AND lease_until<=?) AND response_received=1 ORDER BY updated_at DESC""",
+                (self.run_id, stage_id, request.input_digest, configuration, self.clock())).fetchall()
             for row in rows:
                 if not self._recover_received(db, row):
                     continue
-                return deepcopy(self._read_candidate(row))
+                current = db.execute("SELECT * FROM model_request_journal WHERE request_id=?", (row["request_id"],)).fetchone()
+                return deepcopy(self._read_candidate(current))
         return None
 
     def _recover_received(self, db, row) -> bool:

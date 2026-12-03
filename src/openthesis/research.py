@@ -2998,10 +2998,10 @@ class ResearchWorkflow:
         if options:
             from .research_execution.assertion_cache import review_status
             review = review_status(self.storage, run.run_id, enabled=options["independent_review"])
-        from .research_execution.research_options import DELIVERY_GRAPH
+        from .research_execution.research_options import DELIVERY_GRAPHS
         from .financial_admission import official_core_admission
         admission_ready, admission_gaps = (official_core_admission(context.facts)
-            if run.research_configuration.get("official_graph") == DELIVERY_GRAPH and intensity != "brief"
+            if run.research_configuration.get("official_graph") in DELIVERY_GRAPHS and intensity != "brief"
             else (True, ()))
         base_ids = tuple(spec.stage_id for spec in standard_model_registry().stages if not spec.depends_on)
         stage_results = {
@@ -3195,11 +3195,17 @@ class ResearchWorkflow:
                 report_payload["provider_error_code"] = synthesis.get("_provider_error_code")
                 report_payload["provider_retryable"] = synthesis.get("_provider_retryable")
         readiness_artifacts = self.storage.read_research_working_set(run.run_id)
+        coverage_payload, coverage_proof = report_payload, verification
+        if options and options.get("evidence_to_report"):
+            from .report_content import coverage_content_view
+            coverage_payload, coverage_proof = coverage_content_view({"run_id": run.run_id,
+                "content": {"report": report_payload, "verification": verification}}, readiness_artifacts)
         coverage = ResearchCoverageContract().assess(
-            report_payload, verification, evidence_records=evidence_records, metrics=context.metrics,
+            coverage_payload, coverage_proof, evidence_records=evidence_records, metrics=context.metrics,
             valuation=context.valuation, company=context.company.to_dict(),
             financial_period_coverage=context.financial_period_coverage, intensity=intensity,
-            allow_method_restrictions=bool(options and options.get("delivery")))
+            allow_method_restrictions=bool(options and options.get("delivery")),
+            explain_partials=bool(options and options.get("evidence_to_report")))
         readiness = assess_report_readiness(
             report_payload,
             verification,
@@ -3240,7 +3246,7 @@ class ResearchWorkflow:
                 **({"financial_admission": {"state": "partial_inputs" if admission_ready else "needs_sources",
                                             "missing": list(admission_gaps),
                                             "next_action": "repair_financial_snapshot"}} if admission_gaps else {}),
-                "research_coverage_contract": RESEARCH_COVERAGE_VERSION,
+                "research_coverage_contract": coverage.contract_version,
                 "publication_input_digest": publication.input_digest,
                 "report": report_payload,
                 "verification": verification,

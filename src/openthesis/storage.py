@@ -117,6 +117,16 @@ def _normalize_parsing_observation(raw: Mapping[str, Any]) -> dict[str, Any]:
             if type(raw[key]) is not bool:
                 raise ValueError("FINANCIAL_PARSING_OBSERVATION_INVALID")
             normalized[key] = raw[key]
+    for key, pattern in (("source_search_state", r"(?:incomplete|candidates_found|no_rows_found)"),
+                         ("failure_stage", r"[a-z-]{1,40}"), ("root_error_code", r"[A-Za-z0-9_:]{1,100}")):
+        value = raw.get(key)
+        if isinstance(value, str) and re.fullmatch(pattern, value):
+            normalized[key] = value
+    pages = raw.get("candidate_pages")
+    if isinstance(pages, (list, tuple)) and len(pages) <= 100_000:
+        page_count = normalized.get("page_count", 1_000_000)
+        if all(type(page) is int and 1 <= page <= page_count for page in pages):
+            normalized["candidate_pages"] = sorted(set(pages))
     if 'local_structure' in raw:
         local = raw['local_structure']
         if not isinstance(local, Mapping):
@@ -3376,6 +3386,7 @@ class Storage:
         client_request_id: str,
         request_hash: str,
         run: ResearchRun | None = None,
+        preflight: Callable[[sqlite3.Connection], dict | None] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(snapshot, dict) or not snapshot.get("job_id") or not snapshot.get("run_id"):
             raise ValueError("RESEARCH_JOB_SNAPSHOT_INVALID")
@@ -3418,6 +3429,10 @@ class Storage:
                 )
             elif existing_run is None:
                 raise ValueError("RESEARCH_RUN_NOT_FOUND")
+            if preflight is not None:
+                rejection = preflight(db)
+                if rejection is not None:
+                    return rejection
 
             clean_snapshot = dict(snapshot)
             clean_snapshot.update({"job_id": job_id, "run_id": run_id, "state": "queued"})
@@ -3659,8 +3674,9 @@ class Storage:
                 raise ValueError("RESEARCH_JOB_SNAPSHOT_INVALID")
             return record
 
-    def recover_research_jobs(self, live_owners: set[str]) -> dict[str, Any]:
-        live_owners = {str(owner) for owner in live_owners if str(owner)}
+    def recover_research_jobs(self, live_owners: set[str] | None = None, *,
+                              owner_is_live: Callable[[str], bool] | None = None) -> dict[str, Any]:
+        live_owners = {str(owner) for owner in live_owners or () if str(owner)}
         now = utc_now_iso()
         interrupted_ids: list[str] = []
         released_ids: list[str] = []
@@ -3671,7 +3687,8 @@ class Storage:
                 owner = str(row["execution_owner"] or "")
                 state = str(row["state"])
                 schema_version = int(row["snapshot_schema_version"] or 0)
-                if owner and owner in live_owners:
+                if owner and (owner in live_owners or (owner_is_live is not None and owner_is_live(owner))):
+                    live_owners.add(owner)
                     continue
                 legacy_pending = schema_version == 0 and state in {"queued", "running", "cancelling"}
                 stale_owned = bool(owner)
@@ -3684,6 +3701,18 @@ class Storage:
                     next_state, blocked_reason = "interrupted", "LEGACY_REQUEST_UNAVAILABLE"
                 elif state in {"running", "cancelling"}:
                     next_state, blocked_reason = "interrupted", "EXECUTION_INTERRUPTED"
+                    # The owner is gone. A body already committed to the
+                    # received ledger can be revalidated now, independently
+                    # of the remote uncertainty window for unreceived wires.
+                    if row["operation_type"] in {"research", "model_recovery"}:
+                        db.execute("""UPDATE model_request_journal SET lease_until=0
+                            WHERE run_id=? AND state='running' AND response_received=1
+                            AND EXISTS(SELECT 1 FROM model_received_candidates c
+                                WHERE c.request_id=model_request_journal.request_id)
+                            AND EXISTS(SELECT 1 FROM model_stage_request_heads h
+                                WHERE h.run_id=model_request_journal.run_id
+                                AND h.stage_id=model_request_journal.stage_id
+                                AND h.generation=model_request_journal.generation)""", (row["run_id"],))
                 if next_state != state:
                     interrupted_ids.append(str(row["job_id"]))
                 if owner:

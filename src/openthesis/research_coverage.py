@@ -17,7 +17,9 @@ from .financials import read_metric_period
 
 
 CONTRACT_VERSION = "openthesis.research-coverage.v6-content-blocks"
-READ_COMPATIBLE_VERSIONS = frozenset({CONTRACT_VERSION, "openthesis.research-coverage.v5-local-retention"})
+EVIDENCE_CONTRACT_VERSION = "openthesis.research-coverage.v7-obligation-findings"
+READ_COMPATIBLE_VERSIONS = frozenset({CONTRACT_VERSION, EVIDENCE_CONTRACT_VERSION,
+                                     "openthesis.research-coverage.v5-local-retention"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +106,7 @@ class ObligationCoverage:
     evidence_ids: tuple[str, ...] = ()
     issues: tuple[str, ...] = ()
     applicability_rule: str = ""
+    findings: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +121,11 @@ class ResearchCoverage:
                      if item.state not in {"fulfilled", "not_applicable", "method_restricted"})
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "gaps": self.gaps, "counts": {
+        value = asdict(self)
+        if self.contract_version != EVIDENCE_CONTRACT_VERSION:
+            for row in value["obligations"]:
+                row.pop("findings")
+        return {**value, "gaps": self.gaps, "counts": {
             "answered": sum(item.state == "fulfilled" for item in self.obligations),
             "restricted": sum(item.state in {"method_restricted", "not_applicable"} for item in self.obligations),
             "open": len(self.gaps),
@@ -222,7 +229,8 @@ class ResearchCoverageContract:
                metrics: Sequence[dict] = (), valuation: Mapping[str, Any] | None = None,
                company: Mapping[str, Any] | None = None,
                financial_period_coverage: Mapping[str, Any] | None = None,
-               intensity: str = "standard", allow_method_restrictions: bool = False) -> ResearchCoverage:
+               intensity: str = "standard", allow_method_restrictions: bool = False,
+               explain_partials: bool = False) -> ResearchCoverage:
         value = report if isinstance(report, dict) else {}
         proof = verification if isinstance(verification, dict) else {}
         # Global counters describe the attempt, not each section's trust.
@@ -303,9 +311,10 @@ class ResearchCoverageContract:
                     path, analysis = alternate, candidate
                     break
             references = _references(analysis)
-            local_nodes = [node for node in nodes if node["path"] == path
-                           or node["path"].startswith(path + ".")
-                           or node["path"].startswith(path + "[")]
+            accepted_paths = requirement.paths if explain_partials else (path,)
+            local_nodes = [node for node in nodes if any(node["path"] == item
+                           or node["path"].startswith(item + ".")
+                           or node["path"].startswith(item + "[") for item in accepted_paths)]
             proven_refs = {ref for node in local_nodes for ref in node.get("evidence_ids", ())}
             sources, unknown = (references | proven_refs) & known, (references | proven_refs) - known
             issues = []
@@ -366,9 +375,20 @@ class ResearchCoverageContract:
                      else "generated_unverified" if pending_validation
                      else "verification_failed" if unknown or not local_nodes or unproven
                      else "missing_evidence" if not sources else "missing_source_data")
+            findings = ()
+            if explain_partials:
+                findings = tuple({"node_id": node.get("node_id"), "path": node["path"], "body": node["body"],
+                    "evidence_ids": tuple(ref for ref in node.get("evidence_ids", ()) if ref in known)}
+                    for node in local_nodes if node.get("validation_state") == "verified"
+                    and node.get("role") in {"analysis", "verified_analysis"} and node.get("evidence_ids")
+                    and all(ref in known for ref in node["evidence_ids"]))
+                if issues and findings:
+                    state = "partially_answered"
+                elif state == "missing_analysis" and local_nodes:
+                    state = "generated_unverified"
             rows.append(ObligationCoverage(requirement.obligation_id, state, path,
-                                          tuple(sorted(sources)), tuple(issues)))
-        return ResearchCoverage(self.version,
+                                          tuple(sorted(sources)), tuple(issues), findings=findings))
+        return ResearchCoverage(EVIDENCE_CONTRACT_VERSION if explain_partials else self.version,
                                 all(row.state in {"fulfilled", "not_applicable", "method_restricted"} for row in rows), tuple(rows))
 
     @staticmethod

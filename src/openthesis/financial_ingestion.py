@@ -34,7 +34,7 @@ import types
 # Kept stable for cache-key continuity. Targeted taxonomy dependency is stored
 # separately in each cache payload so unaffected ASTs remain reusable.
 _PDF_TAXONOMY_VERSION = "canonical-taxonomy-v1"
-_PDF_CACHE_POLICY_VERSION = "parse-cache-v6-split-date-headers"
+_PDF_CACHE_POLICY_VERSION = "parse-cache-v7-source-basis-and-quarter-columns"
 
 
 @dataclass
@@ -1303,7 +1303,8 @@ def _period_columns(
     relative_headers: dict[str, tuple[float, str]] = {}
     relative_names = {
         'current': {'本期发生额', '本期金额', '本期', '本年', '本年发生额', '期末余额', 'currentperiod', 'currentyear'},
-        'prior': {'上期发生额', '上期金额', '上期', '上年', '上年发生额', '期初余额', '上年年末余额', 'previousperiod', 'previousyear'},
+        'prior': {'上期发生额', '上期金额', '上期', '上年', '上年发生额', '上年同期发生额',
+                  '上年同期金额', '期初余额', '上年年末余额', 'previousperiod', 'previousyear'},
     }
     # Two period pairs can belong to different entities on the same table.
     # Bind the header axis before deduplicating years. Neither axis order nor
@@ -3656,7 +3657,7 @@ def _parse_local_pdfs_bounded_impl(
             continue
         facts, refs = cached
         results[key] = (facts, refs, None)
-        engine._document_execution[filing.document_id] = {
+        engine._document_execution[filing.document_id] = {**engine._document_execution.get(filing.document_id, {}),
             "source_hash":filing.content_hash, "cache_reused":True,
             "worker_session_start_count":0, "parse_strategy":"positioned-page-checkpoint",
         }
@@ -5320,8 +5321,14 @@ class FinancialIngestionEngine:
             if self._parse_cache_dir is None:
                 continue
             try:
-                payload = self._parse_cache_repository.load(key, self._parse_cache_source_identities.get(key, ""))
+                source_identity = self._parse_cache_source_identities.get(key, "")
+                payload = self._parse_cache_repository.load(key, source_identity)
                 if payload is None:
+                    # A structured original has no PDF parse entry. The
+                    # active-generation mapping checks handle absent entries;
+                    # a broken exact entry or pointer is local parse debt.
+                    if cached_memory is None and self._parse_cache_repository.has_entry(key, source_identity):
+                        pending.add(filing.accession_number)
                     continue
                 if (payload.get("cache_dependencies") != self._mapping_cache_dependencies()
                         and (payload.get("cache_dependencies") is not None or not payload.get("facts"))):
@@ -5339,7 +5346,7 @@ class FinancialIngestionEngine:
                             payload.get("facts", ()), payload.get("financial_mapping_version"), payload.get("evidence", ()))):
                     pending.add(filing.accession_number)
             except (OSError, ValueError, TypeError, AttributeError):
-                continue
+                pending.add(filing.accession_number)
         return frozenset(pending)
 
     def _load_parse_cache(
@@ -5523,7 +5530,8 @@ class FinancialIngestionEngine:
         catalog_dir = self._checkpoint_dir or Path(filing.local_path).parent / '.checkpoints'
         rules_fingerprint = self._compatibility_rules.semantic_fingerprint()
         catalog_started = time.monotonic()
-        catalog = load_document_catalog(catalog_dir, actual_hash, rules_fingerprint)
+        catalog = load_document_catalog(catalog_dir, actual_hash, rules_fingerprint,
+                                        page_texts=document_context.page_texts)
         observation["catalog_cache_hit"] = catalog is not None
         if catalog is None:
             catalog = document_catalog(
@@ -5539,10 +5547,13 @@ class FinancialIngestionEngine:
                     document_units=document_context.units,
                 ),
             )
-            save_document_catalog(catalog_dir, catalog)
+            if not document_context.diagnostic_code:
+                save_document_catalog(catalog_dir, catalog)
         observation["catalog_elapsed_seconds"] = round(time.monotonic() - catalog_started, 4)
         observation["catalog_pages"] = len(catalog['pages'])
         if getattr(document_context, "diagnostic_code", ""):
+            observation.update(source_search_state="incomplete", failure_stage="native-text",
+                               root_error_code=document_context.diagnostic_code)
             return [], [], (document_context.diagnostic_code,)
         page_count = len(document_context.page_texts) or _pdf_page_count(
             filing.local_path, cancel_check=cancel_check, deadline=deadline)
@@ -5655,6 +5666,7 @@ class FinancialIngestionEngine:
         windows = tuple(window for block in sorted(blocks, key=block_priority) for window in block)
         observation.update({"indexed_page_count": len(pages), "window_total": len(windows),
             "page_total": len(pages), "candidate_page_count": len(pages),
+            "candidate_pages": sorted(pages),
             "parse_strategy": "positioned-page-checkpoint",
             "checkpointed_work_unit": "page"})
 
@@ -5740,6 +5752,9 @@ class FinancialIngestionEngine:
                 facts.setdefault(fact.fact_id, fact)
             for ref in checkpoint.evidence:
                 refs.setdefault(ref.evidence_id, ref)
+        from .financial_sources.companion_currency import original_basis_refs
+        for ref in original_basis_refs(company, filing, document_context):
+            refs.setdefault(ref.evidence_id, ref)
         observation["completed_page_count"] = len({
             page for checkpoint in checkpoints for page in checkpoint.window.pages
         })
@@ -5758,6 +5773,7 @@ class FinancialIngestionEngine:
                             "parse_elapsed_seconds": round(time.monotonic() - parse_started, 3),
                             "failure_stage": "parse" if diagnostics else "",
                             "root_error_code": diagnostics[0] if diagnostics else ""})
+        observation["source_search_state"] = "incomplete" if diagnostics else "candidates_found" if facts else "no_rows_found"
         sessions = {}
         for item in observation["pdf_worker_diagnostics"]:
             if not isinstance(item, dict):
@@ -6195,11 +6211,14 @@ class FinancialIngestionEngine:
                     cumulative_title = (statement in {"income_statement", "cash_flow", "comprehensive_income"}
                         and scope == "consolidated" and any(marker in context.statement_evidence
                             for marker in ("年初到报告期末", "年初至报告期末", "年初到報告期末", "年初至報告期末")))
-                    if manifest.fiscal_period in {'FY', 'CY', 'ANNUAL'} or cumulative_title:
-                        # Explicit paired annual current/prior headers are
-                        # real comparative columns, even without year digits.
-                        # Keep their original words and geometry; never resolve
-                        # an isolated/ambiguous header or a quarterly 'prior'.
+                    first_quarter_flow = (company.market == 'CN_A' and company.accounting_standard == 'CAS'
+                        and manifest.fiscal_period == 'Q1' and manifest.period_end.endswith('-03-31')
+                        and statement in {'income_statement', 'cash_flow', 'comprehensive_income'}
+                        and scope == 'consolidated' and not section.summary and bool(context.statement_evidence)
+                        and {column.relative_period for column in columns} == {'current', 'prior'})
+                    if manifest.fiscal_period in {'FY', 'CY', 'ANNUAL'} or cumulative_title or first_quarter_flow:
+                        # These formal flows cover a defined filing interval.
+                        # Keep the paired original headers and column geometry.
                         columns = tuple(replace(column, year=int(manifest.period_end[:4])
                             - (column.relative_period == 'prior'))
                             if column.year == 0 and column.relative_period in {'current', 'prior'} else column

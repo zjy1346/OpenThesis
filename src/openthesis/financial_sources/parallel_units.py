@@ -99,9 +99,9 @@ def proves_parallel_currency(ref, fact):
             or type(fact.source_page) is not int or fact.source_page not in _source_pages(accession, fact.statement)
             or ref.locator != f"page:{fact.source_page}"):
         return False
-    accepted_end = payload["period_end"]
+    accepted_ends = {payload["period_end"]}
     if fact.usage_status == "comparator":
-        accepted_end = f"{int(accepted_end[:4]) - 1}-09-30"
+        accepted_ends.add(f"{int(payload['period_end'][:4]) - 1}-09-30")
     text = _serialized({**payload, "original_page": fact.source_page})
-    return (fact.end_date == accepted_end and ref.excerpt == text
+    return (fact.end_date in accepted_ends and ref.excerpt == text
             and ref.evidence_id == PREFIX + sha256(text.encode()).hexdigest())

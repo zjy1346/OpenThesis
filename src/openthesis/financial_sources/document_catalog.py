@@ -11,7 +11,7 @@ import tempfile
 from ..financial_statement_identity import STATEMENT_MAPPING_VERSION
 
 
-CATALOG_CONTRACT = 'financial-page-catalog-v4'
+CATALOG_CONTRACT = 'financial-page-catalog-v5'
 
 
 def document_catalog(context, source_hash, rules_fingerprint, classify, select_candidates=None):
@@ -36,7 +36,7 @@ def document_catalog(context, source_hash, rules_fingerprint, classify, select_c
         'rules_fingerprint':rules_fingerprint, 'candidate_plan_complete':complete, 'pages':pages}
 
 
-def load_document_catalog(directory, source_hash, rules_fingerprint):
+def load_document_catalog(directory, source_hash, rules_fingerprint, *, page_texts=None):
     """Load a source/rule-bound catalog; malformed or legacy entries miss."""
     material = source_hash + ':' + rules_fingerprint
     path = Path(directory) / 'page-catalogs' / (hashlib.sha256(material.encode()).hexdigest() + '.json')
@@ -44,25 +44,31 @@ def load_document_catalog(directory, source_hash, rules_fingerprint):
         catalog = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, TypeError):
         return None
-    if (catalog.get('contract') != CATALOG_CONTRACT
+    if (not isinstance(catalog, dict) or catalog.get('contract') != CATALOG_CONTRACT
             or catalog.get('statement_mapping_version') != STATEMENT_MAPPING_VERSION
             or catalog.get('source_hash') != source_hash
             or catalog.get('rules_fingerprint') != rules_fingerprint
             or not isinstance(catalog.get('pages'), list)
             or type(catalog.get('candidate_plan_complete')) is not bool):
         return None
+    if page_texts is not None and len(page_texts) != len(catalog['pages']):
+        return None
     for expected, page in enumerate(catalog['pages'], 1):
         if (not isinstance(page, dict) or page.get('page') != expected
                 or not isinstance(page.get('text_sha256'), str)
                 or (catalog['candidate_plan_complete'] and type(page.get('candidate')) is not bool)):
             return None
+        if page_texts is not None and page['text_sha256'] != hashlib.sha256(page_texts[expected - 1].encode()).hexdigest():
+            return None
+    if catalog['candidate_plan_complete'] and not any(page.get('candidate') is True for page in catalog['pages']):
+        return None
     return catalog
 
 
 def candidate_pages_from_catalog(catalog):
     if not isinstance(catalog, dict) or catalog.get('candidate_plan_complete') is not True:
         return None
-    return frozenset(page['page'] for page in catalog['pages'] if page.get('candidate') is True)
+    return frozenset(page['page'] for page in catalog['pages'] if page.get('candidate') is True) or None
 
 
 def save_document_catalog(directory, catalog):

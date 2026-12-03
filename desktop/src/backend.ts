@@ -388,7 +388,7 @@ export function retryResearchStage(
   model: ModelSelection,
   planHash: string,
   confirmNewAttempt = false,
-): Promise<ResearchJob> {
+): Promise<BackendResponse<"research.retry_stage">> {
   return enqueueRequest("research.retry_stage", {
     run_id: runId,
     target,

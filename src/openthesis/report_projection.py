@@ -44,9 +44,15 @@ _INTERNAL_FIELDS = frozenset(
         "role",
         "research_complete",
         "cross_section_synthesis_status",
+        "provider_error_code",
+        "provider_retryable",
         "section_ids",
         "policy_version",
         "schema",
+        # Original identity and verification records already have dedicated report views.
+        "_audit", "claim_id", "claim_ids", "section_id", "claim_contract", "deterministic_fields_source",
+        "accession_number", "consolidated_scope", "dimensions", "filed_at", "form_type",
+        "source_document", "start_date", "unit_provenance", "unit_scale", "period_continuity", "period_coverage", "rejected_periods",
     }
 )
 
@@ -332,6 +338,7 @@ _FIELD_LABELS_HANT = {
 }
 
 _DISPLAY_VALUES_ZH = {
+    "fcfe proxy = operating cash flow - capital expenditure": "股权自由现金流近似值＝经营现金流减资本开支",
     "conditional_policy_grid_not_a_forecast_or_market_price": "条件假设下的敏感性分析，不是预测或市场报价",
     "not_computed_requires_verified_share_count": "尚未计算：需要已核验的股数",
     "calculation": "计算",
@@ -358,6 +365,7 @@ _DISPLAY_VALUES_ZH = {
 }
 
 _DISPLAY_VALUES_EN = {
+    "fcfe proxy = operating cash flow - capital expenditure": "FCFE proxy equals operating cash flow less capital expenditure",
     "conditional_policy_grid_not_a_forecast_or_market_price": "Conditional sensitivity analysis, not a forecast or market quotation",
     "not_computed_requires_verified_share_count": "Not calculated: verified share count required",
     "calculation": "Calculation",
@@ -391,6 +399,7 @@ _DISPLAY_VALUES_ZH.update({"high": "高", "medium": "中", "low": "低"})
 
 _DISPLAY_VALUES_HANT = {
     **_DISPLAY_VALUES_ZH,
+    "fcfe proxy = operating cash flow - capital expenditure": "股權自由現金流近似值＝經營現金流減資本開支",
     "conditional_policy_grid_not_a_forecast_or_market_price": "條件假設下的敏感性分析，不是預測或市場報價",
     "not_computed_requires_verified_share_count": "尚未計算：需要已核驗的股數",
     "calculation": "計算",
@@ -450,24 +459,24 @@ _NESTED_TYPED_FIELDS = {
     "extensions": {"field", "text", "context", "evidence_count"},
 }
 _TYPED_SECTION_FIELDS = {
-    "management_and_capital_allocation": {"summary", "text", "body", "analysis", "conclusion", "management", "capital_allocation", "risks", "limitations"},
+    "management_and_capital_allocation": {"summary", "text", "body", "analysis", "conclusion", "management", "capital_allocation", "risks", "limitations", "governance_and_related_party_oversight"},
     "existing_growth_engines": {"summary", "text", "body", "analysis", "conclusion", "mechanism", "risks", "limitations"},
     "industry_changes_and_value_allocation": {"summary", "text", "body", "analysis", "conclusion", "industry_changes", "value_allocation", "risks", "limitations"},
     "source_risk_review": {"summary", "text", "body", "analysis", "conclusion", "risks", "limitations", "information_gaps"},
-    "valuation_and_sensitivity": {"summary", "text", "body", "analysis", "conclusion", "valuation", "sensitivity", "assumptions", "limitations", "applicability", "reason", "currency", "discount_rate", "terminal_growth_rate", "horizon_years"},
-    "evidence_and_methodology": {"summary", "text", "body", "analysis", "methodology", "limitations"},
+    "valuation_and_sensitivity": {"summary", "text", "body", "analysis", "conclusion", "valuation", "sensitivity", "assumptions", "limitations", "applicability", "reason", "currency", "discount_rate", "terminal_growth_rate", "horizon_years", "base_fcf_period", "cash_flow_basis", "assumption_status", "per_share_status", "status"},
+    "evidence_and_methodology": {"summary", "text", "body", "analysis", "methodology", "limitations", "reporting_framework", "scenario_and_epistemic_discipline"},
     "executive_summary": {"summary", "text", "body", "analysis", "conclusion"},
     "claims": {"text", "conclusion", "argument", "kind", "confidence", "title", "text_format_warning"},
-    "business_model": {"summary", "body", "analysis", "conclusion", "possible_moats", "risks", "unknowns", "strengths", "concerns", "management_and_capital_allocation", "existing_growth_engines"},
-    "financial_quality": {"summary", "body", "analysis", "conclusion", "financial_analysis", "accounting_risk", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions"},
-    "balance_sheet": {"summary", "body", "analysis", "conclusion", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions", "assets", "liabilities", "equity", "total_equity"},
-    "competitive_position": {"summary", "body", "analysis", "conclusion", "possible_moats", "strengths", "concerns", "risks", "unknowns"},
-    "counterarguments": {"title", "counterargument", "argument", "text", "body", "severity", "confidence", "strongest_counterarguments", "unsupported_assumptions", "missing_evidence", "claims"},
+    "business_model": {"summary", "body", "analysis", "conclusion", "possible_moats", "risks", "unknowns", "strengths", "concerns", "management_and_capital_allocation", "existing_growth_engines", "revenue_mix_and_channels"},
+    "financial_quality": {"summary", "body", "analysis", "conclusion", "financial_analysis", "accounting_risk", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions", "cash_flow_and_working_capital_quality"},
+    "balance_sheet": {"summary", "body", "analysis", "conclusion", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions", "assets", "liabilities", "equity", "total_equity", "liquidity_inventory_and_liabilities"},
+    "competitive_position": {"summary", "body", "analysis", "conclusion", "possible_moats", "strengths", "concerns", "risks", "unknowns", "moat_durability_and_erosion_vectors"},
+    "counterarguments": {"title", "counterargument", "argument", "text", "body", "severity", "confidence", "strongest_counterarguments", "key_counterarguments", "unsupported_assumptions", "missing_evidence", "claims"},
     "invalidation_conditions": {"title", "condition", "text", "body", "trigger", "confidence"},
     "leading_indicators": {"title", "indicator", "metric", "text", "body", "confidence"},
     "unresolved_questions": {"title", "question", "text", "body", "confidence"},
     "scenarios": {"summary", "body", "analysis", "conclusion", "base", "bear", "bull", "name", "cagr", "probability", "probability_range", "revenue_cagr_range", "operating_margin_range", "assumptions", "text", "extensions"},
-    "thesis": {"summary", "body", "analysis", "conclusion", "text", "claims", "assumptions", "confidence"},
+    "thesis": {"summary", "body", "analysis", "conclusion", "text", "claims", "assumptions", "confidence", "core_judgment"},
     "implied_expectations": {
         "summary", "body", "analysis", "conclusion", "text", "assumptions", "scenarios",
         "current_price", "share_price", "market_cap", "enterprise_value", "equity_value", "equity_market_value",
@@ -477,7 +486,7 @@ _TYPED_SECTION_FIELDS = {
         "discount_rate", "wacc", "terminal_growth_rate", "margin_of_safety", "formula",
         "source", "evidence", "confidence", "metrics",
         "horizon_years", "market_assumption", "sensitivity_note", "unit", "value", "current", "required",
-        "valuation_and_sensitivity",
+        "valuation_and_sensitivity", "base_fcf_period", "cash_flow_basis", "market_as_of", "price", "status",
     },
 }
 
@@ -1128,6 +1137,8 @@ def project_report_diagnostics(value: Any, *, include_technical: bool = False) -
             )
             for key, child in item.items():
                 name = str(key)
+                if name in _INTERNAL_FIELDS or name in ROOT_METADATA_FIELDS or name.startswith("_"):
+                    continue
                 child_path = f"{path}.{name}" if path else name
                 section = root_section or (name if name in _TYPED_SECTION_FIELDS else "")
                 if not root_section and section:
@@ -1213,6 +1224,19 @@ def report_display_value(value: str, language: str) -> str:
         lambda match: names[match[1]][offset],
         value,
     )
+    labels = {"needs_action": ("需处理", "需處理", "action required"),
+              "material_gap": ("证据缺口", "證據缺口", "evidence gap"),
+              "financial-analyst": ("基础财务分析", "基礎財務分析", "financial analysis"),
+              "accounting-risk-analyst": ("会计风险分析", "會計風險分析", "accounting risk analysis"),
+              "business-analyst": ("商业模式分析", "商業模式分析", "business model analysis"),
+              "source-risk-analysis": ("原始披露风险分析", "原始披露風險分析", "disclosure risk analysis"),
+              "source-industry-analysis": ("原始披露行业分析", "原始披露行業分析", "disclosure-based industry analysis"),
+              "growth-opportunities": ("增长机会研究", "增長機會研究", "growth opportunities research"),
+              "counter-analysis": ("反方分析", "反方分析", "counteranalysis"),
+              "forecast-scenarios": ("情景分析", "情景分析", "scenario analysis"),
+              "READY_WITH_WARNINGS": ("已接纳部分财务数据", "已接納部分財務資料", "partial financial data available")}
+    value = re.sub(r"(?<![A-Za-z0-9_-])(?:" + "|".join(map(re.escape, labels)) + r")(?![A-Za-z0-9_-])",
+                   lambda match: labels[match[0]][offset], value)
     value = re.sub(
         r"(?<![A-Za-z0-9_])prior_artifacts\.base_analyses(?:\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_])",
         names["research_dossier"][offset],

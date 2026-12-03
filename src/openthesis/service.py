@@ -1840,6 +1840,17 @@ class AppService:
         with self.storage.connect() as db:
             return read_wire_states(db, run_id, time.time())
 
+    def _queued_recovery_preflight(self, db, run_id: str, target: str, plan_hash: str) -> dict | None:
+        from .storage_report_reads import read_snapshot
+        artifacts = read_snapshot(db, run_id)["recovery_records"]
+        wires = read_wire_states(db, run_id, time.time())
+        current = self._recovery_planner.describe(artifacts, target=target, request_states=wires)
+        if current["plan_hash"] == plan_hash and current["available"]:
+            return None
+        code = "MODEL_RECOVERY_PLAN_STALE" if current["plan_hash"] != plan_hash else "MODEL_STAGE_RESUME_NOT_AVAILABLE"
+        rejection = {"code": code, "plan": current, "latest_plan_hash": current["plan_hash"]}
+        return {"run_id": run_id, "recovery_plan": current, "recovery_action_rejected": rejection}
+
     def _execute_recovery_plan(
         self,
         run_id: str,
@@ -2057,6 +2068,10 @@ class AppService:
             current_evidence = _cached_filing_evidence(self.storage, filings, cache_only=local_only)
             filing_evidence = list({str(item.get("evidence_id")): item
                 for item in [*saved_evidence, *current_evidence]}.values())
+        if (local_only and retry_issues and not retry_facts
+                and not any(item.get("kind") != "material_gap" for item in filing_evidence)
+                and stored.get("status") == RunStatus.COMPLETED.value):
+            raise ResearchTaskYield("RESEARCH_REVALIDATION_SOURCES_UNAVAILABLE")
         # A stale/missing numeric snapshot removes only quantitative inputs.
         # It does not manufacture new facts or veto independent disclosure
         # analysis. All fresh content still enters the normal stage verifier.
@@ -2157,9 +2172,9 @@ class AppService:
         selected_pack = self._select_pack(str(request.get("pack_id", "")))
         report_language = normalize_language(self.preferences().get("report_language", "zh-CN"))
         from .research_execution.registry import OFFICIAL_RESEARCH_PACK
-        from .research_execution.research_options import DELIVERY_GRAPH, DEPTH_GRAPH, research_options
+        from .research_execution.research_options import EVIDENCE_GRAPH, DEPTH_GRAPH, research_options
         options = research_options(request.get("research_options"),
-                                   official=selected_pack.pack_id == OFFICIAL_RESEARCH_PACK)
+                                   official=selected_pack.pack_id == OFFICIAL_RESEARCH_PACK, strict=True)
         self.storage.save_company(company)
         run = ResearchRun(
             run_id=uuid.uuid4().hex,
@@ -2184,7 +2199,7 @@ class AppService:
                 "research_pack_content_identity": selected_pack.content_hash,
                 "annual_history_years": _research_history_years(request, selected_pack),
                 "run_envelope": envelope,
-                **({"official_graph": DELIVERY_GRAPH if mode == "company" else DEPTH_GRAPH,
+                **({"official_graph": EVIDENCE_GRAPH if mode == "company" else DEPTH_GRAPH,
                     "research_options": options} if options else {}),
             },
         )
@@ -2294,9 +2309,12 @@ class AppService:
             "model": (str((values.get("model") or {}).get("configured_model_id", ""))
                       if operation == "model_recovery" else ""),
             "report_language": str(payload.get("report_language", "zh-CN"))}
+        plan_hash = values.get("plan_hash") if operation == "model_recovery" else None
+        preflight = (lambda db: self._queued_recovery_preflight(db, run_id, values["target"], plan_hash)) if plan_hash else None
         result = self.storage.enqueue_research_job(job.snapshot(), snapshot,
-            client_request_id=self._task_client_id(client_request_id), request_hash=request_hash)
-        self._task_dispatcher.wake()
+            client_request_id=self._task_client_id(client_request_id), request_hash=request_hash, preflight=preflight)
+        if "job_id" in result:
+            self._task_dispatcher.wake()
         return result
 
     def list_research_tasks(self, **options) -> dict:
@@ -2372,8 +2390,8 @@ class AppService:
                 config = _model_config_from_request(reference or {})
                 if config.enabled:
                     self._model_configuration_validator(config)
-            from .research_execution.research_options import DELIVERY_GRAPH
-            if (job.run.research_configuration.get("official_graph") != DELIVERY_GRAPH
+            from .research_execution.research_options import DELIVERY_GRAPHS
+            if (job.run.research_configuration.get("official_graph") not in DELIVERY_GRAPHS
                     and job.operation_type in {"research", "model_recovery"} and request.get("_resume_existing")
                     and any(item.get("unknown") or item.get("active") for item in self._recovery_wire_states(job.run_id))):
                 raise ResearchTaskYield("MODEL_REMOTE_RESULT_UNKNOWN")

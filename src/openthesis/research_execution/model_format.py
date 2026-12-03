@@ -81,7 +81,7 @@ class ModelFormatRecovery:
     def __init__(self, journal):
         self.journal = journal
 
-    def _target_keys(self, request, proof, fields, claim_plan):
+    def _target_keys(self, request, proof, fields, claim_plan, *, bind_validator=True):
         """Identify actual repair work, independent of healthy sibling progress.
 
         These keys are host-owned recovery metadata, not model assertions. A
@@ -97,14 +97,15 @@ class ModelFormatRecovery:
         if claim_plan is not None:
             from ..research_claim_repair import read_pointer
             contract = request.claim_repair_contract
-            return {target.path: digest({**common, "version": claim_plan.version,
+            validator = {"validator": contract.validator_version} if bind_validator else {}
+            return {target.path: digest({**common, **validator, "version": claim_plan.version,
                 "target": asdict(target),
                 "value": read_pointer(proof, target.path),
                 "material": contract.repair_material((target,)) if contract.repair_material else {}})
                 for target in claim_plan.targets}
         return {}
 
-    def _attempted_targets(self, request, stage_id, configuration, keys, *, claim_repair):
+    def _attempted_targets(self, request, stage_id, configuration, keys, *, claim_repair, wire_keys):
         """Read verified journal identities; never trust answer control fields.
 
         A returned, independently journalled repair is not a new attempt just
@@ -165,9 +166,12 @@ class ModelFormatRecovery:
                                 # frozen in v1 receipts. Retain the candidate
                                 # for explicit review instead of a blind fee.
                                 raise RecoveryConflict("MODEL_REPAIR_HISTORY_MATERIAL_UNBOUND")
-                            host_keys = self._target_keys(request, original, (), original_plan)
+                            host_keys = self._target_keys(request, original, (), original_plan, bind_validator=False)
                     if isinstance(host_keys, dict):
                         attempted.update(path for path, key in keys.items() if host_keys.get(path) == key)
+                        prior_wires = payload.get("repair_wire_keys", host_keys)
+                        if isinstance(prior_wires, dict):
+                            attempted.update(path for path, key in wire_keys.items() if prior_wires.get(path) == key)
         return tuple(path for path in keys if path in attempted)
 
     def execute(self, request, invoke: Callable[[], dict], scope, *, transient: bool = False,
@@ -208,8 +212,9 @@ class ModelFormatRecovery:
         request_id = original["request_id"]
         configuration = digest({"configured_model": journal.configuration_fingerprint})
         target_keys = self._target_keys(request, proof, fields, claim_plan)
+        wire_keys = self._target_keys(request, proof, (), claim_plan, bind_validator=False) if claim_plan else {}
         blocked_targets = self._attempted_targets(request, stage_id, configuration, target_keys,
-            claim_repair=claim_repair) if field_repair or claim_repair else ()
+            claim_repair=claim_repair, wire_keys=wire_keys) if field_repair or claim_repair else ()
         original_targets = tuple(target_keys)
         if blocked_targets:
             fields = tuple(path for path in fields if path not in blocked_targets)
@@ -285,6 +290,8 @@ class ModelFormatRecovery:
             identity["claim_repair_plan"] = claim_plan.to_dict()
         if target_keys:
             identity["repair_target_keys"] = target_keys
+        if wire_keys:
+            identity["repair_wire_keys"] = {path: wire_keys[path] for path in target_keys}
 
         transport_contexts = []
 
@@ -372,8 +379,9 @@ class ModelFormatRecovery:
         def read_result(value):
             result = value.get("result")
             if isinstance(result, dict) and result.get("schema") == RECEIVED_SCHEMA:
-                record, _receipt = process_received(result, getattr(request, "reference_bindings", ()), request.input_digest)
-                result = restore_response(record)
+                result, _receipt = process_received(result, getattr(request, "reference_bindings", ()), request.input_digest)
+            if isinstance(result, dict):
+                result = restore_response(result)
             return request.decode_candidate(result)
 
         def verify(candidate, _plan):

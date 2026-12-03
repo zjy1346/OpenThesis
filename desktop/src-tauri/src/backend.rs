@@ -407,6 +407,15 @@ impl BackendProcess {
 fn safe_rpc_failure(error: &Value) -> String {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error.get("message").and_then(Value::as_str);
+    if let (Some(-32602), Some(code @ ("RESEARCH_OPTIONS_UNKNOWN_FIELD" | "RESEARCH_OPTIONS_INVALID_FIELD"))) = (code, message) {
+        let field = error.pointer("/data/field").and_then(Value::as_str).filter(|field| {
+            *field == "research_options" || field.strip_prefix("research_options.").is_some_and(|name| {
+                !name.is_empty() && name.len() <= 40 && name.as_bytes()[0].is_ascii_alphabetic()
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        });
+        return field.map(|field| format!("{code}: {field}")).unwrap_or_else(|| code.to_string());
+    }
     // Preserve only host-owned actionable codes needed by the UI. Arbitrary
     // exception strings can contain stored data, filesystem paths or secrets.
     if matches!(
@@ -422,6 +431,7 @@ fn safe_rpc_failure(error: &Value) -> String {
             | (Some(-32602), Some("RESEARCH_TASK_NOT_REQUEUEABLE"))
             | (Some(-32602), Some("RESEARCH_RUN_HAS_ACTIVE_TASKS"))
             | (Some(-32602), Some("RESEARCH_TASKS_STILL_STOPPING"))
+            | (Some(-32602), Some("RESEARCH_REVIEW_UNAVAILABLE"))
             | (Some(-32602), Some("VISION_TASK_APPROVAL_CONFLICT"))
             | (Some(-32602), Some("VISION_POLICY_CHANGED"))
     ) {
@@ -822,6 +832,7 @@ mod tests {
             "RESEARCH_TASK_NOT_REQUEUEABLE",
             "RESEARCH_RUN_HAS_ACTIVE_TASKS",
             "RESEARCH_TASKS_STILL_STOPPING",
+            "RESEARCH_REVIEW_UNAVAILABLE",
             "VISION_TASK_APPROVAL_CONFLICT",
             "VISION_POLICY_CHANGED",
         ];
@@ -840,6 +851,13 @@ mod tests {
                 super::safe_rpc_failure(&serde_json::json!({"code": -32602, "message": message})),
                 "research core request failed (-32602)"
             );
+        }
+        for (field, expected) in [
+            ("research_options.research_depth", "RESEARCH_OPTIONS_UNKNOWN_FIELD: research_options.research_depth"),
+            ("C:/private/session.json", "RESEARCH_OPTIONS_UNKNOWN_FIELD"),
+        ] {
+            assert_eq!(super::safe_rpc_failure(&serde_json::json!({"code": -32602,
+                "message": "RESEARCH_OPTIONS_UNKNOWN_FIELD", "data": {"field": field}})), expected);
         }
         assert_eq!(
             super::safe_rpc_failure(&serde_json::json!({"code": -32603,

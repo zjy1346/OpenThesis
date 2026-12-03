@@ -228,8 +228,9 @@ def _compatible_annual_money_inputs(
 
 def _compatible_gross_profit_inputs(
     revenue: dict[str, Any] | None, cost: dict[str, Any] | None,
+    *, annual: bool,
 ) -> bool:
-    """Require same-subject, same-source annual inputs before deriving gross profit.
+    """Require same-subject, same-source inputs before deriving gross profit.
 
     FCF retains its historical compatibility policy above. Gross profit is a
     separate accounting inference and needs stronger identity evidence because
@@ -238,7 +239,7 @@ def _compatible_gross_profit_inputs(
     """
 
     return bool(
-        _compatible_annual_money_inputs(revenue, cost)
+        _compatible_annual_money_inputs(revenue, cost, annual_only=annual)
         and revenue.get("company_id")
         and revenue.get("company_id") == cost.get("company_id")
         and revenue.get("entity", "") == cost.get("entity", "")
@@ -251,6 +252,22 @@ def _compatible_gross_profit_inputs(
         and revenue.get("period_start")
         and revenue.get("period_start") == cost.get("period_start")
     )
+
+
+def _gross_profit_metrics(values, revenue_source, cost_source, *, annual):
+    revenue = values.get("revenue")
+    gross_profit = values.get("gross_profit")
+    cost = values.get("cost_of_revenue")
+    signed = bool(cost_source and cost_source.get("cost_basis") == "signed_expense")
+    basis = "reported" if gross_profit is not None else None
+    sources = []
+    if (gross_profit is None and revenue is not None and revenue >= 0 and cost is not None
+            and (cost >= 0 or signed) and _compatible_gross_profit_inputs(revenue_source, cost_source, annual=annual)):
+        gross_profit = revenue + cost if signed else revenue - cost
+        basis = "revenue_plus_signed_cost_of_revenue" if signed else "revenue_minus_cost_of_revenue"
+        sources = ["fact:" + info["fact_id"] for info in (revenue_source, cost_source)]
+    return {"gross_profit": gross_profit, "gross_margin": safe_divide(gross_profit, revenue),
+            "gross_profit_basis": basis, **({"gross_profit_evidence_ids": sources} if sources else {})}
 
 
 def _free_cash_flow_gap_reason(
@@ -501,7 +518,7 @@ def _latest_by_interim_period(
     period_ends: dict[tuple[int, str], str] = {}
     for fact in facts:
         period = _period(fact.get("fiscal_period"))
-        if period in _ANNUAL_PERIODS:
+        if not period or period in _ANNUAL_PERIODS:
             continue
         year = int(fact["fiscal_year"])
         concept = str(fact["concept"])
@@ -926,25 +943,8 @@ def calculate_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         comparison_year = year - 1 if year - 1 in matrix else None
         previous = matrix.get(comparison_year, {}) if comparison_year is not None else {}
         revenue = values.get("revenue")
-        gross_profit = values.get("gross_profit")
-        cost_of_revenue = values.get("cost_of_revenue")
-        revenue_source = money_fact_metadata.get((year, "revenue"))
-        cost_source = money_fact_metadata.get((year, "cost_of_revenue"))
-        signed_cost = bool(cost_source and cost_source.get("cost_basis") == "signed_expense")
-        gross_profit_basis = "reported" if gross_profit is not None else None
-        gross_profit_sources = []
-        if (
-            gross_profit is None
-            and revenue is not None
-            and revenue >= 0
-            and cost_of_revenue is not None
-            and (cost_of_revenue >= 0 or signed_cost)
-            and _compatible_gross_profit_inputs(revenue_source, cost_source)
-        ):
-            gross_profit = revenue + cost_of_revenue if signed_cost else revenue - cost_of_revenue
-            gross_profit_basis = ("revenue_plus_signed_cost_of_revenue" if signed_cost
-                                  else "revenue_minus_cost_of_revenue")
-            gross_profit_sources = ["fact:" + item["fact_id"] for item in (revenue_source, cost_source)]
+        gross_profit_metrics = _gross_profit_metrics(values, money_fact_metadata.get((year, "revenue")),
+            money_fact_metadata.get((year, "cost_of_revenue")), annual=True)
         operating_income = values.get("operating_income")
         net_income = values.get("net_income")
         operating_cash_flow = values.get("operating_cash_flow")
@@ -1065,9 +1065,7 @@ def calculate_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "restatement_available": restatement_available,
                 "comparison_versions": comparison_versions,
                 "operating_margin": safe_divide(operating_income, revenue),
-                "gross_margin": safe_divide(gross_profit, revenue),
-                "gross_profit_basis": gross_profit_basis,
-                **({"gross_profit_evidence_ids": gross_profit_sources} if gross_profit_sources else {}),
+                **gross_profit_metrics,
                 "operating_income_growth": growth_rate(operating_income, previous.get("operating_income")),
                 "operating_income_growth_status": "unresolved_restatement" if "operating_income" in comparison_versions else growth_status(operating_income, previous.get("operating_income")),
                 "net_income_growth": net_income_growth,
@@ -1235,6 +1233,7 @@ def calculate_interim_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any
                     operating_cash_flow, capex, operating_meta, capex_meta),
                 "money_metadata": money_metadata,
                 "debt_to_assets": safe_divide(liabilities, assets),
+                **_gross_profit_metrics(values, money_metadata.get("revenue"), money_metadata.get("cost_of_revenue"), annual=False),
                 **_annual_roe_details(values, {}),
             }
         )

@@ -423,7 +423,13 @@ export function useWorkbenchSession(taskViews?: Parameters<typeof useResearchTas
     if (!report) throw new Error("report is unavailable");
     if (!model) throw new Error("a model selection is required");
     setError(null);
-    tasks.acceptJob(await retryResearchStage(report.run_id, target, model, planHash, confirmNewAttempt));
+    const result = await retryResearchStage(report.run_id, target, model, planHash, confirmNewAttempt);
+    if ("recovery_action_rejected" in result) {
+      const current = reportValue.current;
+      if (current?.run_id === result.run_id) commitReport({ ...current, recovery_plan: result.recovery_plan });
+      throw new Error(result.recovery_action_rejected.code);
+    }
+    tasks.acceptJob(result);
   };
 
   const revalidateSaved = async () => {

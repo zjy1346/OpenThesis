@@ -154,7 +154,7 @@ export type BackendResult = {
   "research.start": ResearchJob;
   "research.market_snapshot": MarketSnapshotPreview;
   "research.retry_growth": ResearchJob;
-  "research.retry_stage": ResearchJob;
+  "research.retry_stage": ResearchJob | import("./types").RecoveryActionRejection;
   "research.revalidate_saved": ResearchJob;
   "research.review_saved": ResearchJob;
   "research.retry_model_stages": ResearchJob;

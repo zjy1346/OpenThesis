@@ -16,6 +16,7 @@ from ..disclosure_identity import DisclosureIdentityResolver
 from ..financial_inline_xbrl import extract_inline_xbrl
 from ..financial_source_errors import LOCAL_PARSER_AVAILABILITY_CODES
 from ..disclosure_index import cached_page_texts
+from .companion_currency import bind_companion_currencies
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +96,7 @@ class FinancialPdfSource:
             batch_timeout_seconds=self.engine._batch_timeout_seconds,
             deadline=deadline,
         ) if pdf_filings else {}
+        parsed_pdfs = bind_companion_currencies(company, pdf_filings, parsed_pdfs)
         batches: dict[str, tuple[CandidateBatch, ...]] = {}
         all_evidence = []
         for index, filing in enumerate(filings, start=1):

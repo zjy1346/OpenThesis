@@ -61,13 +61,18 @@ def process_received(record, bindings, input_digest):
     # fail or be upgraded independently without changing the received bytes.
     from .responses import response_record
     from .reference_aliases import bind_response_record
-    if record.get("schema") != SCHEMA:
+    if (not isinstance(record, dict) or record.get("schema") != SCHEMA
+            or not isinstance(record.get("receipt"), dict) or record["receipt"].get("response_received") is not True
+            or not isinstance(record.get("diagnostics"), list)):
         raise ValueError("MODEL_RESPONSE_ENVELOPE_INVALID")
     body = record["body"]
-    if record["format"] == "text":
+    format_ = record.get("format")
+    if format_ == "text" and isinstance(body, str):
         from ..providers import _parse_model_json
         body = ModelResponse(_parse_model_json(body), record["receipt"], record["diagnostics"])
-    elif record["format"] == "response":
+    elif format_ == "response" and isinstance(body, dict):
         body = ModelResponse(body, record["receipt"], record["diagnostics"])
+    elif format_ != "legacy" or not isinstance(body, dict):
+        raise ValueError("MODEL_RESPONSE_ENVELOPE_INVALID")
     value, receipt = response_record(body)
     return bind_response_record(value, receipt, bindings, input_digest)

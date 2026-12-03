@@ -240,9 +240,13 @@ class OfficialFinancialPreparer:
         if request.repair and not request.force:
             cached_view = cached_view or self._active_view(subject, filings, request, cancelled)
             healthy = self._healthy_accessions(subject, filings, cached_view)
+            quarters_to_parse = {item.period_end[:4] for item in filings if item.fiscal_period in {"Q1", "Q3"}
+                and (item.accession_number in request.recovery_targets or item.accession_number not in healthy)}
             parse_targets = tuple(item for item in filings
                 if item.accession_number in request.recovery_targets
-                or item.accession_number not in healthy)
+                or item.accession_number not in healthy
+                or (subject.market == "CN_A" and subject.accounting_standard == "CAS"
+                    and item.fiscal_period == "H1" and item.period_end[:4] in quarters_to_parse))
         target_accessions = {item.accession_number for item in parse_targets}
         reused_accessions = tuple(item.accession_number for item in filings
                                   if item.accession_number not in target_accessions)
@@ -324,12 +328,14 @@ class OfficialFinancialPreparer:
         )
         canonical = view.canonical_dataset
         check_cancelled()
-        accepted_ids = {fact.fact_id for fact in view.facts}
+        from ..financial_pipeline import financial_cache_facts
+        retained_facts = financial_cache_facts(view, filings)
+        accepted_ids = {fact.fact_id for fact in retained_facts}
         audit_only = [fact for fact in canonical.resolved_facts
                       if fact.accession_number in target_accessions and fact.fact_id not in accepted_ids]
         publication = self.storage.replace_financial_ingestion(
             storage_key, sorted(target_accessions),
-            [fact for fact in view.facts if fact.accession_number in target_accessions],
+            [fact for fact in retained_facts if fact.accession_number in target_accessions],
             [fact for fact in canonical.quarantined_facts if fact.accession_number in target_accessions],
             compiler_validation_groups(tuple(group for group in canonical.validations
                                              if group.identity[0] in target_accessions)),

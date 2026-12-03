@@ -424,12 +424,15 @@ function Invoke-RuntimeAttempt {
 
 $previousDataDir = $env:OPENTHESIS_DATA_DIR
 $previousDataDirPresent = Test-Path Env:OPENTHESIS_DATA_DIR
+$previousWebViewDir = $env:WEBVIEW2_USER_DATA_FOLDER
+$previousWebViewDirPresent = Test-Path Env:WEBVIEW2_USER_DATA_FOLDER
 $results = @()
 $failures = @()
 try {
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         $attemptDataDir = Join-Path $projectRoot ("build\portable-runtime-data\attempt-{0}-{1}" -f $attempt, [guid]::NewGuid().ToString("N"))
         $env:OPENTHESIS_DATA_DIR = $attemptDataDir
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $attemptDataDir "webview2"
         try {
             $result = Invoke-RuntimeAttempt -Attempt $attempt -DataDirectory $attemptDataDir
             $results += $result
@@ -462,6 +465,11 @@ try {
         PersistentReportRead = $persistentReportSmoke
     } | ConvertTo-Json -Compress
 } finally {
+    if ($previousWebViewDirPresent) {
+        $env:WEBVIEW2_USER_DATA_FOLDER = $previousWebViewDir
+    } else {
+        Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+    }
     if ($previousDataDirPresent) {
         $env:OPENTHESIS_DATA_DIR = $previousDataDir
     } else {
