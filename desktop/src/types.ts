@@ -621,6 +621,7 @@ export type FinancialDiagnostics = {
 
 export type ResearchReport = {
   run_id: string;
+  report_task?: Pick<ResearchJob, "job_id" | "state"> | null;
   research_intensity?: ResearchIntensity;
   can_review_saved?: boolean;
   independent_review?: { state: "disabled" | "pending" | "completed" | "unknown";

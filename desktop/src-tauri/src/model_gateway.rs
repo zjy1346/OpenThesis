@@ -1890,13 +1890,13 @@ fn parse_openai_compatible_message(
         };
         return Ok((content, Some(normalized_finish_reason.to_string())));
     }
-    let content = message
-        .and_then(|value| value.get("content"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            GatewayError::new("MODEL_RESPONSE_INVALID", invalid_content_message, false)
-        })?;
-    Ok((content.to_string(), finish_reason.map(str::to_string)))
+    let invalid = || GatewayError::new("MODEL_RESPONSE_INVALID", invalid_content_message, false);
+    let message = message.ok_or_else(invalid)?;
+    let parts = crate::model_stream::visible_text_parts(message.get("content")).map_err(|_| invalid())?;
+    if parts.is_empty() && finish_reason != Some("length") {
+        return Err(invalid());
+    }
+    Ok((parts.concat(), finish_reason.map(str::to_string)))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2817,6 +2817,17 @@ mod tests {
             assert_eq!(error.code, "MODEL_RESPONSE_FORMAT_UNSUPPORTED");
             assert_eq!(error.http_status, Some(status));
         }
+    }
+
+    #[test]
+    fn length_receipt_distinguishes_reasoning_only_from_visible_text() {
+        for (content, expected) in [(Value::Null, ""), (json!([{"type":"text","text":"answer"}]), "answer")] {
+            let receipt = json!({"choices":[{"message":{"reasoning_content":"private","content":content},"finish_reason":"length"}]});
+            assert_eq!(parse_openai_compatible_message(&receipt, "invalid").unwrap(),
+                       (expected.to_string(), Some("length".to_string())));
+        }
+        let malformed = json!({"choices":[{"message":{"content":[{"type":"text","text":42}]},"finish_reason":"length"}]});
+        assert!(parse_openai_compatible_message(&malformed, "invalid").is_err());
     }
 
     #[test]

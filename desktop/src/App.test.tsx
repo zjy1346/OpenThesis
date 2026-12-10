@@ -736,9 +736,10 @@ describe("report-first workbench", () => {
     const initialBootstrapCalls = vi.mocked(bootstrapBackend).mock.calls.length;
 
     fireEvent.click(screen.getByRole("button", { name: "Research history" }));
+    await waitFor(() => expect(bootstrapBackend).toHaveBeenCalledTimes(initialBootstrapCalls + 1));
     fireEvent.click(screen.getByRole("button", { name: "Refresh research history" }));
 
-    await waitFor(() => expect(bootstrapBackend).toHaveBeenCalledTimes(initialBootstrapCalls + 1));
+    await waitFor(() => expect(bootstrapBackend).toHaveBeenCalledTimes(initialBootstrapCalls + 2));
   });
 
   it("reuses the same idempotency key when a company-task acknowledgement is retried", async () => {

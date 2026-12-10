@@ -5,7 +5,11 @@ error is never evidence that deterministic input has exhausted its strategies.
 This module cannot accept facts, perform I/O, or schedule another attempt.
 """
 from ..resilience.contracts import RecoveryOutcome, RecoveryState
-from ..financial_source_errors import LOCAL_PARSER_AVAILABILITY_CODES, SOURCE_ERROR_ACTIONS
+from ..financial_source_errors import (
+    LOCAL_PARSER_AVAILABILITY_CODES,
+    SOURCE_ERROR_ACTIONS,
+    TRANSIENT_SOURCE_CODES,
+)
 import re
 
 
@@ -27,6 +31,9 @@ _EXTERNAL = frozenset({
     "FILING_DOWNLOAD_INCOMPLETE", "FILING_TIMEOUT", "RATE_LIMITED",
     "VISION_EXTERNAL_FAILED", "VISION_NETWORK_ERROR", "VISION_TIMEOUT", "VISION_RATE_LIMITED",
 })
+_EXTERNAL_WAIT_ACTIONS = {
+    "RECOVERY_PROVIDER_CIRCUIT_OPEN": "wait_for_provider_cooldown_or_select_alternative",
+}
 
 
 def continuity_financial_outcome(continuity):
@@ -66,6 +73,14 @@ def unavailable_outcome(code: str, *, stage: str = "discovery") -> RecoveryOutco
         return RecoveryOutcome(RecoveryState.NEEDS_ACTION,
             next_actions=(action,),
             diagnostic_code=code)
+    if code in _EXTERNAL_WAIT_ACTIONS:
+        return RecoveryOutcome(RecoveryState.WAITING_EXTERNAL,
+            next_actions=(_EXTERNAL_WAIT_ACTIONS[code],), diagnostic_code=code)
+    if code in _EXTERNAL | TRANSIENT_SOURCE_CODES:
+        action = SOURCE_ERROR_ACTIONS.get(code) or (
+            "retry_download" if stage == "download" else "retry_discovery")
+        return RecoveryOutcome(RecoveryState.WAITING_EXTERNAL,
+            next_actions=(action,), diagnostic_code=code)
     if code in SOURCE_ERROR_ACTIONS:
         return RecoveryOutcome(RecoveryState.NEEDS_ACTION,
             next_actions=(SOURCE_ERROR_ACTIONS[code],), diagnostic_code=code)
@@ -80,9 +95,6 @@ def unavailable_outcome(code: str, *, stage: str = "discovery") -> RecoveryOutco
                 "RECOVERY_ACTION_USAGE_EXHAUSTED"}:
         return RecoveryOutcome(RecoveryState.EXHAUSTED,
             next_actions=("extend_recovery_budget",), diagnostic_code=code)
-    if code in _EXTERNAL:
-        return RecoveryOutcome(RecoveryState.WAITING_EXTERNAL,
-            next_actions=("retry_download" if stage == "download" else "retry_discovery",), diagnostic_code=code)
     if code == "NO_FILINGS_AVAILABLE":
         return RecoveryOutcome(RecoveryState.NEEDS_ACTION,
             next_actions=("provide_official_source_or_retry_discovery",), diagnostic_code=code)
@@ -113,17 +125,30 @@ def preparation_outcome(view, publication, errors, *, currency_ambiguous=False) 
     # An unavailable parser process is not proof of a bad financial number.
     # Actual rejected facts/currency conflicts retain their integrity priority.
     error_codes = {error.rsplit(":", 1)[-1] for error in errors}
-    local_unavailable = sorted(error_codes & LOCAL_PARSER_AVAILABILITY_CODES)
-    if (local_unavailable and not error_codes & _INTEGRITY
-            and not currency_ambiguous and not view.quarantined_facts):
-        outcome = unavailable_outcome(local_unavailable[0])
-        return RecoveryOutcome(outcome.state, candidate_artifact_ids=artifact_ids,
-            next_actions=outcome.next_actions, diagnostic_code=outcome.diagnostic_code)
-    if currency_ambiguous or view.readiness.level.value == "blocked":
+    groups = tuple(view.canonical_dataset.validations)
+    has_integrity_failure = bool(
+        currency_ambiguous
+        or error_codes & _INTEGRITY
+        or view.quarantined_facts
+        or any(str(group.status).upper() in {"REJECTED", "CONFLICTED"} for group in groups)
+    )
+    if has_integrity_failure:
+        integrity_code = ("FINANCIAL_CURRENCY_LANE_AMBIGUOUS" if currency_ambiguous else
+            next((error.rsplit(":", 1)[-1] for error in errors
+                  if error.rsplit(":", 1)[-1] in _INTEGRITY), "FILING_DATA_QUALITY_FAILED"))
+        if integrity_code in _INTEGRITY:
+            outcome = unavailable_outcome(integrity_code)
+            return RecoveryOutcome(outcome.state, candidate_artifact_ids=artifact_ids,
+                next_actions=outcome.next_actions, diagnostic_code=outcome.diagnostic_code)
         return RecoveryOutcome(RecoveryState.BLOCKED_INTEGRITY,
             candidate_artifact_ids=artifact_ids,
             next_actions=("repair_or_replace_conflicting_official_evidence",),
-            diagnostic_code="FINANCIAL_CURRENCY_LANE_AMBIGUOUS" if currency_ambiguous else "FILING_DATA_QUALITY_FAILED")
+            diagnostic_code=integrity_code)
+    local_unavailable = sorted(error_codes & LOCAL_PARSER_AVAILABILITY_CODES)
+    if local_unavailable:
+        outcome = unavailable_outcome(local_unavailable[0])
+        return RecoveryOutcome(outcome.state, candidate_artifact_ids=artifact_ids,
+            next_actions=outcome.next_actions, diagnostic_code=outcome.diagnostic_code)
     # Classify catalog codes only, never free-form provider/parser prose.
     ordered_errors = sorted(errors, key=lambda error: (
         0 if error.rsplit(":", 1)[-1] in _INTEGRITY else 1))
@@ -131,16 +156,24 @@ def preparation_outcome(view, publication, errors, *, currency_ambiguous=False) 
         code = error.rsplit(":", 1)[-1]
         outcome = unavailable_outcome(code, stage="download" if ":download:" in error else "discovery")
         if (code in _EXTERNAL | _INTEGRITY | _CONFIGURATION or code in SOURCE_ERROR_ACTIONS or code == "VISION_CONSENT_REQUIRED"
+                or code in TRANSIENT_SOURCE_CODES or code in _EXTERNAL_WAIT_ACTIONS
                 or code in {"OFFICIAL_SOURCE_INTERNAL_FAILED", "OFFICIAL_LOCAL_IO_UNAVAILABLE",
                     "RECOVERY_INCIDENT_BUDGET_EXHAUSTED", "RECOVERY_INCIDENT_TIME_EXHAUSTED",
                     "RECOVERY_ACTION_USAGE_EXHAUSTED"}):
             return RecoveryOutcome(outcome.state, candidate_artifact_ids=artifact_ids,
                 next_actions=outcome.next_actions, diagnostic_code=outcome.diagnostic_code)
     for diagnostic in view.diagnostics:
-        if diagnostic in _EXTERNAL | _CONFIGURATION or diagnostic in SOURCE_ERROR_ACTIONS or diagnostic == "VISION_CONSENT_REQUIRED":
+        if (diagnostic in _EXTERNAL | _CONFIGURATION or diagnostic in SOURCE_ERROR_ACTIONS
+                or diagnostic in TRANSIENT_SOURCE_CODES or diagnostic in _EXTERNAL_WAIT_ACTIONS
+                or diagnostic == "VISION_CONSENT_REQUIRED"):
             outcome = unavailable_outcome(diagnostic)
             return RecoveryOutcome(outcome.state, candidate_artifact_ids=artifact_ids,
                 next_actions=outcome.next_actions, diagnostic_code=outcome.diagnostic_code)
+    if view.readiness.level.value == "blocked":
+        return RecoveryOutcome(RecoveryState.BLOCKED_INTEGRITY,
+            candidate_artifact_ids=artifact_ids,
+            next_actions=("repair_or_replace_conflicting_official_evidence",),
+            diagnostic_code="FILING_DATA_QUALITY_FAILED")
     return RecoveryOutcome(RecoveryState.NEEDS_ACTION,
         candidate_artifact_ids=artifact_ids, next_actions=tuple(view.readiness.actions)
         or ("repair_required_official_evidence",), diagnostic_code="FILING_DATA_QUALITY_FAILED")

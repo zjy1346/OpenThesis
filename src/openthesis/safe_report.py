@@ -28,6 +28,7 @@ class SafeReportAssembler:
         continuity: dict[str, Any],
         language: str,
         renderer_error: str = "",
+        include_technical: bool = False,
     ) -> SafeReport:
         is_english = language.lower().startswith("en")
         is_hant = language.lower() in {"zh-tw", "zh-hk", "zh-hant"}
@@ -57,12 +58,16 @@ class SafeReportAssembler:
             if not key[0] or key in seen:
                 continue
             seen.add(key)
-            rows.append(f"- {key[1] or key[0]} (`{key[0]}`)")
+            if include_technical or key[1]:
+                rows.append(f"- {key[1] or key[0]}" + (f" (`{key[0]}`)" if include_technical else ""))
         if not rows:
             rows.append("- " + ("No completed stage output yet." if is_english else "尚无已完成阶段成果。"))
         action = localized("Review the reported stage, then resume only the affected step.",
             "请检查所示阶段，并仅恢复受影响的步骤。", "請檢查所示階段，並僅恢復受影響的步驟。")
         diagnostic = str(latest.get("error_code") or renderer_error or "REPORT_RENDER_FALLBACK")
+        markdown_diagnostic = f"`run_id: {run_id}`  \n`status: {status}`  \n`diagnostic: {diagnostic}`" if include_technical else ""
+        html_diagnostic = (f"<code>run_id: {html.escape(run_id)} · status: {html.escape(status)} · "
+                           f"diagnostic: {html.escape(diagnostic)}</code>") if include_technical else ""
         retained_title = localized("Retained verified content", "保留的可信正文", "保留的可信正文")
         def context_body(node):
             context = " · ".join(str(item["text"]) for item in node.get("context", ()))
@@ -108,7 +113,7 @@ class SafeReportAssembler:
             f"## {retained_title}\n\n{retained_markdown}" if nodes else "",
             f"## {stage_title}\n\n" + "\n".join(rows),
             f"## {next_title}\n\n{action}",
-            f"`run_id: {run_id}`  \n`status: {status}`  \n`diagnostic: {diagnostic}`",
+            markdown_diagnostic,
         ))
         body = "".join(f"<li>{html.escape(row[2:])}</li>" for row in rows)
         rendered = (
@@ -123,7 +128,7 @@ class SafeReportAssembler:
                 for node in nodes) if nodes else "") +
             f"<h2>{html.escape(stage_title)}</h2><ul>{body}</ul>"
             f"<h2>{html.escape(next_title)}</h2><p>{html.escape(action)}</p>"
-            f"<code>run_id: {html.escape(run_id)} · status: {html.escape(status)} · diagnostic: {html.escape(diagnostic)}</code>"
+            f"{html_diagnostic}"
             "</article>"
         )
         return SafeReport(markdown, rendered, nodes)

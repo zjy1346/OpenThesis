@@ -31,7 +31,7 @@ import type {
 } from "../types";
 
 export type WorkbenchError =
-  | { kind: "core-unavailable"; detail?: string }
+  | { kind: "core-unavailable"; detail?: string; code?: string }
   | { kind: "storage-recovery-required" }
   | { kind: "research-failed"; detail: string; code?: string; disclosureUrl?: string }
   | { kind: "report-unavailable"; run_id: string; company_name: string; ticker: string; code: string };
@@ -139,7 +139,10 @@ export function useWorkbenchSession(taskViews?: Parameters<typeof useResearchTas
       storageMaintenanceRequired.current = true;
       setError({ kind: "storage-recovery-required" });
     } else if (!storageMaintenanceRequired.current) {
-      setError({ kind: "core-unavailable" });
+      const message = reason instanceof Error ? reason.message : reason;
+      const code = typeof message === "string" && /^CORE_(SIDECAR_MISSING|RUNTIME_UNAVAILABLE|SPAWN_FAILED|STARTUP_[A-Z]+)$/.test(message)
+        ? message : undefined;
+      setError({ kind: "core-unavailable", code });
     }
   }, []);
 

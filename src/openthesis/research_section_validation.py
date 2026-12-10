@@ -222,7 +222,7 @@ def project_supported_sections(
     verify_claims: Callable[[list[dict[str, Any]]], Mapping[str, Any]],
     prose_supported: Callable[[str, list[str]], bool],
     available_evidence: set[str],
-    *, computed_fields: Mapping[str, Any] | None = None,
+    *, computed_fields: Mapping[str, Any] | None = None, scope_conflict: Callable[[str], bool] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return independently supported content and a source-bound audit.
 
@@ -583,6 +583,16 @@ def project_supported_sections(
             return projected if projected else _ABSENT
         if isinstance(value, (str, int, float)) and not isinstance(value, bool):
             text = str(value).strip()
+            if isinstance(value, str) and scope_conflict and scope_conflict(text):
+                # A labelled hypothesis or question must not bypass source
+                # scope. Retain only independent sentences that pass the
+                # usual verification below, with the same original locators.
+                sentences = independent_sentences(text)
+                retained = [sentence for sentence in sentences if not scope_conflict(sentence)]
+                reject(path, "financial_scope_conflict")
+                if not retained:
+                    return _ABSENT
+                value = text = "\n".join(retained)
             if not factual and declared_assumption and isinstance(value, (int, float)):
                 # A numeric assumption is explicitly typed by its containing
                 # forecast/scenario and `assumptions` field. It is labelled,

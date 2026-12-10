@@ -18,7 +18,7 @@ _EVIDENCE_FIELDS = frozenset({
     "evidence_id", "evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids",
     "source_evidence_ids", "input_evidence_ids", "classification_evidence_ids",
     "evidence_ref", "required_evidence_ids", "source_id", "source_ids", "analysis_source_id",
-    "assigned_evidence_ids",
+    "assigned_evidence_ids", "opposing_or_limiting_evidence_ids",
 })
 _FACT_FIELDS = frozenset({"fact_id", "fact_ids", "input_fact_ids", "accepted_fact_ref"})
 _MIXED_FIELDS = frozenset({"inputs"})

@@ -495,21 +495,6 @@ def typed_section_fields(section: str) -> frozenset[str]:
     """Return the declared top-level fields for a report section."""
 
     return frozenset(_TYPED_SECTION_FIELDS.get(section, ()))
-_REQUIRED_QUALITATIVE_SECTIONS = (
-    "executive_summary",
-    "claims",
-    "business_model",
-    "financial_quality",
-    "balance_sheet",
-    "competitive_position",
-    "growth_opportunities",
-    "counterarguments",
-    "scenarios",
-    "thesis",
-    "invalidation_conditions",
-    "leading_indicators",
-    "unresolved_questions",
-)
 _MISSING = object()
 _EXTENSION_PROSE_FIELDS = frozenset({
     "mechanism", "analysis", "explanation", "detail", "summary", "reason", "description",
@@ -1053,9 +1038,10 @@ def format_report_semantic_value(value: Any, field: str | None, currency: str | 
 def normalize_report_sections(value: Any, language: str) -> dict[str, Any]:
     """Normalize legacy/partial synthesis into one section-aware view.
 
-    This function does not invent qualitative conclusions. Missing sections
-    receive an explicit localized capability/evidence notice so a partially
-    valid synthesis cannot silently erase whole report areas.
+    This function does not invent qualitative conclusions or populate each
+    missing section with the same placeholder. The report-level completeness
+    projection summarizes missing topics once while leaving their content
+    absent.
     """
 
     report = normalize_content_aliases(value) if isinstance(value, dict) else {}
@@ -1090,17 +1076,6 @@ def normalize_report_sections(value: Any, language: str) -> dict[str, Any]:
                 counter[canonical] = counter[alias]
             counter.pop(alias, None)
         report["counterarguments"] = counter
-    locale = normalize_language(language)
-    missing = (
-        "This section was not returned with verifiable content in the current research stage."
-        if locale == EN
-        else "本研究階段未返回可驗證的此章節內容。"
-        if locale == ZH_HANT
-        else "当前研究阶段未返回可验证的此章节内容。"
-    )
-    for key in _REQUIRED_QUALITATIVE_SECTIONS:
-        if report.get(key) in (None, "", [], {}):
-            report[key] = missing
     return report
 
 

@@ -3540,6 +3540,14 @@ class Storage:
             row = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (job_id,)).fetchone()
         return self._research_job_record_from_row(row) if row is not None else None
 
+    def active_research_job_for_run(self, run_id: str) -> dict[str, str] | None:
+        with self.connect() as db:
+            row = db.execute("""SELECT job_id, state FROM research_jobs WHERE run_id=? AND archived=0
+                AND state IN ('queued','running','cancelling','waiting_input','interrupted')
+                ORDER BY state IN ('queued','running','cancelling') DESC, queue_sequence DESC LIMIT 1""",
+                (run_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def cancel_waiting_research_job(self, job_id: str) -> dict[str, Any] | None:
         """Cancel before claim (or after unwind); a claimant wins atomically."""
         with self.connect() as db:
@@ -3733,7 +3741,7 @@ class Storage:
             pending = db.execute(
                 """SELECT 1 FROM research_jobs WHERE archived=0
                     AND lower(operation_type) NOT LIKE '%install%'
-                    AND state IN ('queued','interrupted','waiting_input') LIMIT 1"""
+                    AND state IN ('queued','running','cancelling','interrupted','waiting_input') LIMIT 1"""
             ).fetchone() is not None
             current_setting = db.execute(
                 "SELECT value FROM settings WHERE key='research_queue_paused'"
@@ -3743,17 +3751,29 @@ class Storage:
                 db.execute("UPDATE settings SET value='true' WHERE key='research_queue_paused'")
                 self._bump_research_jobs_revision_db(db)
                 paused = True
+            elif paused and not pending and not remaining_live_owner:
+                # Previous versions persisted a shutdown pause even on an empty
+                # desktop. Only an explicit pause has a reason to survive here.
+                reason = db.execute("SELECT value FROM settings WHERE key='research_queue_pause_reason'").fetchone()
+                if reason is None or reason["value"] != "explicit":
+                    db.execute("UPDATE settings SET value='false' WHERE key='research_queue_paused'")
+                    self._bump_research_jobs_revision_db(db)
+                    paused = False
             owners = sorted({str(r[0]) for r in db.execute(
                 "SELECT execution_owner FROM research_jobs WHERE execution_owner<>''"
             ).fetchall()})
             return {"interrupted_job_ids": interrupted_ids, "released_job_ids": released_ids,
                     "queue_paused": paused, "live_owners": owners}
 
-    def set_research_queue_paused(self, paused: bool) -> None:
+    def set_research_queue_paused(self, paused: bool, *, for_shutdown: bool = False) -> None:
         value = "true" if paused else "false"
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT value FROM settings WHERE key='research_queue_paused'").fetchone()
+            if paused and not for_shutdown:
+                db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('research_queue_pause_reason','explicit')")
+            elif not paused:
+                db.execute("DELETE FROM settings WHERE key='research_queue_pause_reason'")
             if row is None or str(row["value"]).casefold() != value:
                 db.execute(
                     "INSERT INTO settings(key,value) VALUES('research_queue_paused',?) "

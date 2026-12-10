@@ -35,6 +35,14 @@ def _proofs(value: Any):
             yield from _proofs(item)
 
 
+def accepted_source_nodes(validation):
+    """Only the host's current, displayable and source-bound conclusions count."""
+    return {node["node_id"] for proof in _proofs(validation.trusted_output)
+            for node in proof.get("nodes", ()) if isinstance(node, dict) and node.get("node_id")
+            and node.get("display_eligible") is True and node.get("evidence_ids")
+            and node.get("validation_state") in {"verified", "labelled", "assumption"}}
+
+
 def stage_flow(result, sources, *, generation: int, request_rows=()) -> dict[str, Any]:
     source_ids = sorted({str(item["evidence_id"]) for item in sources if isinstance(item, dict)
         and item.get("kind") != "material_gap" and item.get("evidence_id")})

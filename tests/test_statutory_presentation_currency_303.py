@@ -82,6 +82,37 @@ def test_company_without_this_prefix_is_the_same_bound_issuer_not_a_subsidiary()
     assert len(compile_rows(company, filing, facts, refs).accepted_facts) == 2
 
 
+AUDITED_CAS = (
+    "公司营业执照统一社会信用代码：91370000163099420E。"
+    "冰轮环境技术股份有限公司全体股东：审计意见类型：标准的无保留意见。"
+    "我们认为，后附的财务报表在所有重大方面按照企业会计准则的规定编制，"
+    "公允反映了冰轮环境技术股份有限公司的财务状况。"
+)
+
+
+def test_issuer_bound_clean_audit_opinion_supplies_only_missing_currency():
+    company, filing, facts, refs = parse(basis=AUDITED_CAS, currency="")
+    assert len(facts) == 2
+    proof = next(ref for ref in refs if ref.evidence_id.startswith("unit:statutory:"))
+    assert proof.locator == "page:3"
+    assert len(compile_rows(company, filing, facts, refs).accepted_facts) == 2
+
+
+@pytest.mark.parametrize("opinion", ["保留意见", "否定意见", "无法表示意见"])
+def test_qualified_or_adverse_audit_opinion_never_supplies_statutory_currency(opinion):
+    basis = AUDITED_CAS.replace("标准的无保留意见", opinion)
+    company, filing, facts, refs = parse(basis=basis, currency="")
+    assert not any(ref.evidence_id.startswith("unit:statutory:") for ref in refs)
+    assert not compile_rows(company, filing, facts, refs).accepted_facts
+
+
+def test_explicit_non_cny_reporting_currency_blocks_audit_opinion_basis():
+    basis = AUDITED_CAS + "本公司以美元作为列报货币。"
+    company, filing, facts, refs = parse(basis=basis, currency="USD")
+    assert not any(ref.evidence_id.startswith("unit:statutory:") for ref in refs)
+    assert not compile_rows(company, filing, facts, refs).accepted_facts
+
+
 @pytest.mark.parametrize("mutation", ["proof_currency", "proof_version", "foreign_source", "missing_basis", "forged_amount"])
 def test_compiler_independently_rejects_forged_or_unbound_legal_proof(mutation):
     company, filing, facts, refs = parse()

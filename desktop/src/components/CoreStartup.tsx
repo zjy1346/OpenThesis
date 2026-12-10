@@ -17,6 +17,20 @@ const COPY = {
   },
 };
 
+const startupActions: Record<string, readonly [string, string, string]> = {
+  CORE_SIDECAR_MISSING: ["The research core is missing. Extract the entire ZIP to a new local folder and reopen OpenThesis.", "缺少研究核心。请将整个 ZIP 解压到新的本地文件夹，再打开 OpenThesis。", "缺少研究核心。請將整個 ZIP 解壓縮到新的本機資料夾，再開啟 OpenThesis。"],
+  CORE_RUNTIME_UNAVAILABLE: ["The research core runtime is unavailable. Extract the entire ZIP to a local folder you can write to, then reopen OpenThesis.", "研究核心的运行库不可用。请将整个 ZIP 解压到可写的本地文件夹，再打开 OpenThesis。", "研究核心的執行階段程式庫無法使用。請將整個 ZIP 解壓縮到可寫入的本機資料夾，再開啟 OpenThesis。"],
+  CORE_SPAWN_FAILED: ["Windows could not start the research core. Check Windows Security protection history for OpenThesis, then retry.", "Windows 未能启动研究核心。请在 Windows 安全中心的保护历史记录中查看是否有 OpenThesis 相关记录，然后重试。", "Windows 無法啟動研究核心。請在 Windows 安全性的保護歷程記錄中查看是否有 OpenThesis 相關記錄，然後重試。"],
+  CORE_STARTUP_EXITED: ["The research core closed before it was ready. Close OpenThesis and reopen it from the fully extracted folder.", "研究核心在就绪前退出。请关闭 OpenThesis，再从完整解压的文件夹重新打开。", "研究核心在就緒前結束。請關閉 OpenThesis，再從完整解壓縮的資料夾重新開啟。"],
+  CORE_STARTUP_TIMEOUT: ["The research core did not respond in time. Close other OpenThesis windows, then retry.", "研究核心未在启动时限内响应。请关闭其他 OpenThesis 窗口，然后重试。", "研究核心未在啟動期限內回應。請關閉其他 OpenThesis 視窗，然後重試。"],
+  CORE_STARTUP_PROTOCOL: ["The desktop and research core could not connect. Extract a fresh copy of the full ZIP into a new folder and reopen it.", "桌面程序和研究核心未能完成连接。请将同一个 ZIP 完整解压到新文件夹，再重新打开。", "桌面程式和研究核心無法完成連線。請將同一個 ZIP 完整解壓縮到新資料夾，再重新開啟。"],
+};
+
+export function startupAction(code: string | undefined, language: string) {
+  const entry = code ? startupActions[code] : undefined;
+  return entry?.[language === "en" ? 0 : language === "zh-Hant" ? 2 : 1];
+}
+
 export function CoreStartup({ language }: { language: string }) {
   const [elapsed, setElapsed] = useState(0);
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof getBackendInitializationStatus>> | null>(null);

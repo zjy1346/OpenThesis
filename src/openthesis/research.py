@@ -265,6 +265,14 @@ def _compile_agent_prompt_bundle(
     """Build the exact provider prompts used for budget accounting."""
     language_instruction = OUTPUT_LANGUAGE_INSTRUCTIONS[report_language]
     role = _agent_role(agent_id, role_id)
+    if prior_artifacts.get("downstream_question") and not prior_artifacts.get("material_request_delivery"):
+        from .research_execution.base_questions import downstream_prompt
+        return CORE_SYSTEM_PROMPT + "\n" + language_instruction, downstream_prompt(
+            context_json, agent_id, report_language, prior_artifacts)
+    if prior_artifacts.get("base_question_packet") and not prior_artifacts.get("material_request_delivery"):
+        from .research_execution.base_questions import question_prompt
+        return CORE_SYSTEM_PROMPT + "\n" + language_instruction, question_prompt(
+            context_json, agent_id, report_language, prior_artifacts["compact_output_contract"])
     claim_contract = _claim_contract_shape()
     def stable_record(value):
         if isinstance(value, dict):
@@ -1414,6 +1422,18 @@ def _supported_research_fields(
     # Conflicting explicit IDs remain unusable instead of being overwritten.
     records = {key: {**record, "evidence_id": key} for key, record in records.items()
                if isinstance(record, dict) and record.get("evidence_id") in (None, "", key)}
+    from .research_financial_scope import financial_scope_conflict
+    dated_balances = {}
+    for key, row in records.items():
+        if (key in available and row.get("kind") == "financial_fact" and row.get("concept") in {"inventory", "accounts_receivable"}
+                and row.get("source_page") and row.get("value") is not None and row.get("end_date")
+                and not row.get("dimensions") and row.get("scope") != "parent"
+                and row.get("validation_status") == "VERIFIED"
+                and row.get("usage_status") not in {"rejected", "unverified", "quarantined"}):
+            dated_balances.setdefault(row["concept"], set()).add(str(row["end_date"])[:4])
+
+    def scope_conflict(text):
+        return financial_scope_conflict(text, dated_balances)
     def verify(claims):
         return verify_agent_output({"claims": claims}, available, language, records)
 
@@ -1423,6 +1443,9 @@ def _supported_research_fields(
         cache_key = (text, tuple(refs))
         if cache_key in prose_cache:
             return prose_cache[cache_key]
+        if scope_conflict(text):
+            prose_cache[cache_key] = "contradicted"
+            return "contradicted"
         cited = [records[ref] for ref in refs if ref in records]
         from .research_numeric_assertions import disclosure_quantity_conflicted
         if disclosure_quantity_conflicted(text, cited):
@@ -1474,7 +1497,8 @@ def _supported_research_fields(
     from .research_assertions import ensure_assertion_session
     with ensure_assertion_session():
         safe, audit = project_supported_sections(output, fields,
-                                          verify, prose, available, computed_fields=computed_fields)
+                                          verify, prose, available, computed_fields=computed_fields,
+                                          scope_conflict=scope_conflict)
     from .research_section_validation import content_digest
     from .research_assertions import independent_sentences
     for node in audit.get("nodes", ()):
@@ -1725,6 +1749,14 @@ def _gate_stage_output(
                         "rejected_reasons": [item["reason"] for item in audit.get("quarantined_paths", [])]})
         trusted["_lineage"] = lineage
         trusted["_verified_claim_count"] = verified
+        shape = result.get("_validation")
+        if isinstance(shape, dict) and (shape.get("passed") is False or not retained):
+            verification["passed"] = False
+            verification["issues"] = list(dict.fromkeys([*verification.get("issues", ()), *shape.get("issues", ())]))
+            if not retained and not shape.get("issues"):
+                verification["issues"].append("No supported growth opportunity was retained." if normalize_language(language) == EN
+                                              else "未保留具有来源依据的增长机会。")
+            trusted["_verification_state"] = "completed_partial" if retained else "failed_verification"
     return trusted, verification
 
 
@@ -2385,7 +2417,8 @@ class ResearchWorkflow:
         return result
 
     def _recover_synthesis_output_sections(self, context_json: str, projected: dict[str, Any],
-            original: dict[str, Any], *, run: ResearchRun | None = None) -> dict[str, Any]:
+            original: dict[str, Any], *, run: ResearchRun | None = None,
+            targets: tuple[str, ...] | None = None) -> dict[str, Any]:
         """Deliver a shared dependency closure once; refine only unfinished work."""
         from collections import deque
         from .research_execution.analysis_references import resolve_references
@@ -2393,7 +2426,7 @@ class ResearchWorkflow:
         from .research_execution.model_output import response_refused
         from .report_readiness import section_has_substance
 
-        sections = list(dict.fromkeys([*(key for key in REQUIRED_REPORT_SECTIONS if key != "claims"),
+        sections = list(targets) if targets is not None else list(dict.fromkeys([*(key for key in REQUIRED_REPORT_SECTIONS if key != "claims"),
             *sorted({path.split(".")[0] for item in ResearchCoverageContract.obligations
                      for path in item.paths if path.split(".")[0] != "claims"})]))
         result = deepcopy(original)
@@ -2435,7 +2468,9 @@ class ResearchWorkflow:
             "model": self.model_config.public_id, "language": self.report_language,
             "prompt": self.pack.prompt("prompts/research-synthesizer.md"), "targets": missing,
         })
-        groups = deque([missing] if missing else [])
+        shared_question = projected.get("downstream_question") == "final-synthesis"
+        groups = (deque((section,) for section in missing) if targets is not None and not shared_question
+                  else deque([missing] if missing else []))
         parts, attempts = [], []
         route_hold = None
         empty_length_groups = set()
@@ -3723,11 +3758,28 @@ class ResearchWorkflow:
         )
         from .research_execution.reference_aliases import reference_aliases, supplied_bindings
         bindings = supplied_bindings(user_prompt, reference_aliases(context_json))
+        journal = getattr(self._model_context, "journal", None)
+        options = getattr(journal, "research_options", None) or {}
+        targeted_cutoff = options.get("targeted_cutoff")
+        continue_missing = options.get("continue_missing_questions", False)
+        # The 3.5.3 writer is asked for new judgments only. The host assembles
+        # accepted upstream sections before compiling any missing-section work.
+        # Applying the full-report shape here requests those same sections twice.
+        contract = (None if prior_artifacts.get("downstream_question") == "final-synthesis"
+                    else _agent_output_contract(role, output_schema))
+        duties = (prior_artifacts.get("compact_output_contract") or {}).get("duties", {})
+        if targeted_cutoff and duties and (continue_missing or agent_id in {"financial-analyst", "business-analyst"}):
+            owners = {name: duty for duty, definition in duties.items() for name in definition["sections"]}
+            version = ("official-source-question-v1" if prior_artifacts.get("base_question_packet") else
+                       "official-role-continuation-v2" if continue_missing else "official-role-cutoff-v1")
+            contract = ModelOutputContract(version,
+                tuple(OutputField(name) for name in owners), cutoff_continuation=True,
+                field_owners=tuple(owners.items()), continue_missing=continue_missing)
         request = ModelStageRequest(
             agent_id, system_prompt, user_prompt,
             max_input_bytes=(provider_context_capability(self._stage_budget_provider(agent_id)).max_input_bytes
                              if enforce_local_budget else None),
-            output_contract=None if prior_artifacts.get("material_request_delivery") else _agent_output_contract(role, output_schema),
+            output_contract=None if prior_artifacts.get("material_request_delivery") else contract,
             claim_repair_contract=(self._claim_repair_contract(context_json)
                 if role == "research-synthesizer" and not prior_artifacts.get("material_request_delivery")
                 and not prior_artifacts.get("research_depth_contract") else None),
@@ -3774,6 +3826,15 @@ class ResearchWorkflow:
         # into the whole generated-token ceiling or disable thinking globally.
         reasoning_estimate = 2_048 if synthesis or extended else 1_024
         observed_allowance = getattr(self.provider, "output_allowance", None)
+        options = getattr(journal, "research_options", None) or {}
+        combined_duties = compact_root or (journal is not None and journal.compact_official
+                                           and stage_id in {"counter-analysis", "final-synthesis"})
+        if (combined_duties and options.get("question_packets") and options.get("thinking") in {"auto", "high", "max"}
+                and callable(observed_allowance)):
+            # The first business, financial and counter readings each own multiple
+            # duties. A reasoning model can consume the previous allowance before
+            # emitting even the first field. Provider and run ceilings still apply.
+            reasoning_estimate = 12_288
         desired = (observed_allowance(visible_target, reasoning_estimate) if callable(observed_allowance)
             else visible_target + reasoning_estimate)
         # Even without a user hint the planner has a provisional context. Do

@@ -1043,6 +1043,7 @@ def _comparison_version_nodes(metrics, language, currency):
 
 def _financial_nodes(
     content: dict[str, Any], language: str, *, show_comparison_base: bool = False,
+    opening_period: str | None = None, opening_concepts: frozenset[str] = frozenset(),
 ) -> tuple[tuple[ReportNode, ...], tuple[ReportNode, ...]]:
     metrics = content.get("metrics")
     if not isinstance(metrics, list):
@@ -1258,12 +1259,13 @@ def _financial_nodes(
         for code in dict.fromkeys(period_diagnostics)
     ]
     if latest is not None:
+        covered = opening_concepts if metric_periods[id(latest)].period_end == opening_period else frozenset()
         detail_items: list[tuple[str, str, bool]] = [
             (("Cash conversion" if english else "現金利潤轉化率" if traditional else "现金利润转化率"), format_cash_conversion(latest, language), metric_applicable(latest, "cash_conversion") and "cash_conversion_status" in latest),
             (("Definition" if english else "計算口徑" if traditional else "计算口径"), cash_conversion_definition(latest, language), metric_applicable(latest, "cash_conversion") and "cash_conversion_status" in latest),
             (("Gross margin" if english else "毛利率"), format_percent(latest.get("gross_margin")), latest.get("gross_margin") is not None),
-            (("Net income growth" if english else "淨利潤增長" if traditional else "净利润增长"), format_growth(latest.get("net_income_growth"), latest.get("net_income_growth_status"), language), latest.get("net_income_growth") is not None or latest.get("net_income_growth_status") is not None),
-            (("Operating cash-flow growth" if english else "經營現金流增長" if traditional else "经营现金流增长"), format_growth(latest.get("operating_cash_flow_growth"), latest.get("operating_cash_flow_growth_status"), language), latest.get("operating_cash_flow_growth") is not None or latest.get("operating_cash_flow_growth_status") is not None),
+            (("Net income growth" if english else "淨利潤增長" if traditional else "净利润增长"), format_growth(latest.get("net_income_growth"), latest.get("net_income_growth_status"), language), "net_income" not in covered and (latest.get("net_income_growth") is not None or latest.get("net_income_growth_status") is not None)),
+            (("Operating cash-flow growth" if english else "經營現金流增長" if traditional else "经营现金流增长"), format_growth(latest.get("operating_cash_flow_growth"), latest.get("operating_cash_flow_growth_status"), language), "operating_cash_flow" not in covered and (latest.get("operating_cash_flow_growth") is not None or latest.get("operating_cash_flow_growth_status") is not None)),
         ]
         visible_details = [(label, value) for label, value, visible in detail_items if visible]
         if visible_details:
@@ -1274,7 +1276,8 @@ def _financial_nodes(
         tensions = [
             tension
             for metric in metrics
-            if isinstance(metric, dict)
+            if (metric_periods[id(metric)].period_end != opening_period
+                or not {"net_income", "operating_cash_flow"} <= opening_concepts)
             for tension in metric.get("financial_tensions", [])
             if isinstance(tension, dict)
             and isinstance(tension.get("observations"), dict)
@@ -1438,13 +1441,15 @@ def _financial_change_to_explain(content, evidence):
     from .financial_comparatives import comparison_binding
     from .research_calculations import prove_calculation
 
-    if metric_profile(content.get("company")) == "bank":
-        return None
+    bank = metric_profile(content.get("company")) == "bank"
+    concepts = ("revenue", "net_income") if bank else ("revenue", "net_income", "operating_cash_flow")
     accepted = {item["evidence_id"]: {**item, "fact_id": item["evidence_id"].removeprefix("fact:")}
                 for item in evidence if isinstance(item, dict) and item.get("kind") == "financial_fact"
                 and isinstance(item.get("evidence_id"), str) and item["evidence_id"].startswith("fact:")}
     records = tuple(accepted.values())
-    for rows in (content.get("interim_metrics"), content.get("metrics")):
+    comparisons = []
+    newest = ""
+    for rows in (content.get("metrics"), content.get("interim_metrics")):
         if not isinstance(rows, (list, tuple)):
             continue
         for row in rows:
@@ -1454,27 +1459,47 @@ def _financial_change_to_explain(content, evidence):
                 continue
             if not period.period_end:
                 continue
+            newest = max(newest, period.period_end)
             metadata = row.get("money_metadata") or {}
             changes, identifiers = [], []
-            for concept in ("net_income", "operating_cash_flow"):
+            for concept in concepts:
                 entry = metadata.get(concept) or {}
                 current = "fact:" + str(entry.get("fact_id") or "")
                 if current not in accepted:
-                    break
+                    continue
                 comparison = comparison_binding(accepted[current], records)
                 prior = "fact:" + str(comparison.prior_fact_id or "")
                 if comparison.status != "available" or prior not in accepted:
-                    break
+                    continue
                 proof = prove_calculation({"concept": concept + "_growth", "formula": concept + "_growth", "unit": "ratio",
                     "evidence_ids": [current, prior], "inputs": {"current": current, "previous": prior}},
                     records, derive_value=True)
                 if not proof.record:
-                    break
-                changes.append(float(proof.record["value"]))
+                    continue
+                changes.append((concept, float(proof.record["value"])))
                 identifiers.extend((current, prior))
-            if len(changes) == 2 and changes[0] * changes[1] < 0:
-                return period.period_end, changes[0], changes[1], tuple(identifiers)
+            if len(changes) >= 2:
+                comparisons.append((period.period_end, changes, tuple(identifiers)))
+    if comparisons:
+        end, changes, identifiers = max(comparisons, key=lambda item: (item[0], len(item[1])))
+        return end, newest, changes, identifiers, bank
     return None
+
+
+def _report_locator_pages(locator: str) -> tuple[str, ...]:
+    """Read explicit page labels and lists without treating section numbers as pages."""
+    result = []
+    for match in re.finditer(
+        r"(?:\b(?:pages?\s*:|pp?\.)\s*(?P<en>[1-9]\d{0,5}(?:\s*[,、–-]\s*[1-9]\d{0,5})*)"
+        r"|第\s*(?P<zh>[1-9]\d{0,5}(?:\s*[,、–-]\s*[1-9]\d{0,5})*)\s*[页頁])",
+        locator, re.IGNORECASE,
+    ):
+        for part in re.split(r"\s*[,、]\s*", match.group("en") or match.group("zh")):
+            limits = re.split(r"\s*[–-]\s*", part)
+            first, last = int(limits[0]), int(limits[-1])
+            if 0 <= last - first <= 30:
+                result.extend(map(str, range(first, last + 1)))
+    return tuple(dict.fromkeys(result))
 
 
 _REPORT_SECTION_KEYS = (
@@ -2025,21 +2050,40 @@ def assemble_report_document(
         tuple(value["evidence_ids"]), tuple(value["evidence_locations"]),
         not bool(value["locators"]),
     ) for index, (key, value) in enumerate(grouped.items(), 1))
-    citations = {evidence_id: (source.title, locator)
+    citations = {evidence_id: (source.title, locator, source.url)
                  for source in sources for evidence_id, locator in source.evidence_locations}
+
+    def source_link(label, url, page=None):
+        if not url.startswith(("https://", "http://")):
+            return label
+        destination = url.split("#", 1)[0] + f"#page={page}" if page else url
+        return f"[{label}]({destination})"
+
+    def locator_links(label, url, locator):
+        pages = _report_locator_pages(locator)
+        if len(pages) <= 1:
+            return source_link(label, url, pages[0] if pages else None)
+        return " · ".join(source_link(
+            f"{label} · " + (f"page {page}" if locale == EN else f"第 {page} 頁" if locale == ZH_HANT else f"第 {page} 页"),
+            url, page) for page in pages)
 
     def citation_note(evidence_ids):
         labels = []
+        seen = set()
         for evidence_id in evidence_ids:
             reference = citations.get(evidence_id)
             if reference is None:
                 continue
-            title, locator = reference
+            title, locator, url = reference
+            # A single judgment may use several statement pages and a separate
+            # management disclosure. Keep each distinct source page accessible.
+            identity = (url or title, tuple(_report_locator_pages(locator)) or locator)
+            if identity in seen:
+                continue
+            seen.add(identity)
             label = f"{title} ({locator})" if locator else title
-            if label not in labels:
-                labels.append(label)
-            if len(labels) >= 2:
-                break
+            label = locator_links(label, url, locator)
+            labels.append(label)
         return " · ".join(labels)
 
     def original_page_links(evidence_ids):
@@ -2049,17 +2093,13 @@ def assemble_report_document(
             if not source.url.startswith(("https://", "http://")):
                 continue
             for evidence_id, locator in source.evidence_locations:
-                page = re.fullmatch(r"(?:page:\s*|p\.\s*|第\s*)([1-9]\d*)(?:\s*[页頁])?", locator or "", re.IGNORECASE)
-                if evidence_id not in wanted or not page:
+                if evidence_id not in wanted:
                     continue
-                label = (f"Original, page {page[1]}" if locale == EN else f"原頁第 {page[1]} 頁" if locale == ZH_HANT
-                         else f"原件第 {page[1]} 页")
-                link = f"[{label}]({source.url.split('#', 1)[0]}#page={page[1]})"
-                if link not in links:
-                    links.append(link)
-                if len(links) == 3:
-                    return " · ".join(links)
-        return " · ".join(links)
+                for page in _report_locator_pages(locator):
+                    label = (f"Original, page {page}" if locale == EN else f"原頁第 {page} 頁" if locale == ZH_HANT
+                             else f"原件第 {page} 页")
+                    links.append(source_link(label, source.url, page))
+        return " · ".join(dict.fromkeys(links))
 
     try:
         readiness_value = readiness_for_report_artifact(
@@ -2098,7 +2138,7 @@ def assemble_report_document(
         key
         for key in qualitative_required
         if (
-            raw_report.get(key) in (None, "", [], {})
+            display_report.get(key, raw_report.get(key)) in (None, "", [], {})
             and key not in stage_fallbacks
         )
         or (
@@ -2108,8 +2148,8 @@ def assemble_report_document(
             in {"notice", "placeholder", "source", "unknown"}
         )
         or (
-            isinstance(raw_report.get(key), dict)
-            and str(raw_report[key].get("role") or "").casefold()
+            isinstance(display_report.get(key, raw_report.get(key)), dict)
+            and str(display_report.get(key, raw_report.get(key)).get("role") or "").casefold()
             in {"notice", "placeholder", "source", "unknown"}
         )
     ) if isinstance(raw_report, dict) else qualitative_required
@@ -2169,6 +2209,8 @@ def assemble_report_document(
         nonlocal ordinal
         section_record = validation_record or validation_record_for_section(section_id)
         section_nodes = tuple(nodes)
+        if section_nodes and section_nodes[0].kind == "heading" and section_nodes[0].text == title:
+            section_nodes = section_nodes[1:]
         if not any(node.kind not in {"heading", "confidence_heading"} and
                    (node.text.strip() or node.rows) for node in section_nodes):
             return
@@ -2191,7 +2233,7 @@ def assemble_report_document(
         )
         blocks.append(_section(
             ordinal, section_id, title,
-            (ReportNode("heading", title, level=2), *section_nodes),
+            (ReportNode("heading", title, level=1 if section_id == "report-identity" else 2), *section_nodes),
             claim_ids=section_claim_ids,
             assumption_ids=assumption_ids,
             evidence_ids=evidence_ids,
@@ -2204,12 +2246,13 @@ def assemble_report_document(
             language=locale,
         ))
 
-    complete_title = final is not None and readiness.complete
-    brand_title = (
-        ("OpenThesis Long-term Company Research" if complete_title else "OpenThesis Staged Research") if locale == EN
-        else ("OpenThesis 長期公司研究" if complete_title else "OpenThesis 階段性研究") if locale == ZH_HANT
-        else ("OpenThesis 长期公司研究" if complete_title else "OpenThesis 阶段性研究")
-    )
+    title = company_name or ("OpenThesis Research Report" if locale == EN else
+                             "OpenThesis 研究報告" if locale == ZH_HANT else "OpenThesis 研究报告")
+    if not company_name and final is not None and not readiness.complete:
+        title = ("OpenThesis Staged Research" if locale == EN else
+                 "OpenThesis 階段研究報告" if locale == ZH_HANT else "OpenThesis 阶段研究报告")
+    if company_name and identity.get("ticker") and identity["ticker"] not in company_name:
+        title = f"{company_name} · {identity['ticker']}"
     disclaimer = (
         "Research assistance only; not investment advice or a trade instruction."
         if locale == EN
@@ -2217,11 +2260,10 @@ def assemble_report_document(
         if locale == ZH_HANT
         else "本报告用于研究辅助，不构成投资建议或交易指令。"
     )
-    identity_nodes = [
-        ReportNode("paragraph", f"{company_name} · {identity['ticker']}" if identity.get("ticker") and identity["ticker"] not in company_name else company_name)
-        if company_name else ReportNode("paragraph", str(run_id)),
-        ReportNode("paragraph", disclaimer),
-    ]
+    identity_nodes = [ReportNode("paragraph", disclaimer)]
+    if include_technical:
+        label = "Research run" if locale == EN else "研究運行" if locale == ZH_HANT else "研究运行"
+        identity_nodes.append(ReportNode("paragraph", f"{label} · {run_id}"))
     if identity.get("market"):
         from .markets import market_profile
         try:
@@ -2233,7 +2275,7 @@ def assemble_report_document(
                 identity_nodes.append(ReportNode("paragraph", identity["market"]))
     add_section(
         "report-identity",
-        brand_title,
+        title,
         identity_nodes,
     )
 
@@ -2249,15 +2291,24 @@ def assemble_report_document(
                     "來源更正" if locale == ZH_HANT else "来源更正", (ReportNode("paragraph", message),),
                     role="notice", materiality="non_material", is_substantive=False,
                     diagnostic_code="source_confirmed_fact_correction")
-    if not safe_artifacts:
-        message = (
-            "No usable research report is available. Start a company research run to build one."
-            if locale == EN else
-            "研究尚未形成可用报告。请先发起公司研究。"
-            if locale != ZH_HANT else
-            "尚未形成研究報告。請先發起公司研究。"
-        )
-        add_section("research-status", "Research status" if locale == EN else "研究狀態" if locale == ZH_HANT else "研究状态", (ReportNode("paragraph", message),))
+    status = str(run_status).casefold()
+    status_title = "Research status" if locale == EN else "研究狀態" if locale == ZH_HANT else "研究状态"
+    if not safe_artifacts or status in {"created", "running"}:
+        if status in {"created", "running"}:
+            message = ("Research is in progress. View the existing task for progress and available actions."
+                if locale == EN else "研究進行中。可開啟目前任務查看進度與可用操作。"
+                if locale == ZH_HANT else "研究进行中。可打开当前任务查看进度与可用操作。")
+        elif status in {"partial", "interrupted", "cancelled", "failed"}:
+            message = ("This research has no report text yet. Open the existing task to check available recovery actions."
+                if locale == EN else "此研究尚無正文。請開啟原任務查看可用的恢復操作。"
+                if locale == ZH_HANT else "此研究尚无正文。请打开原任务查看可用的恢复操作。")
+        else:
+            message = (
+                "No usable research report is available. Start a company research run to build one."
+                if locale == EN else "尚未形成研究報告。請先發起公司研究。"
+                if locale == ZH_HANT else "研究尚未形成可用报告。请先发起公司研究。"
+            )
+        add_section("research-status", status_title, (ReportNode("paragraph", message),))
     elif final is None or not readiness.complete:
         final_content = final.get("content") if isinstance(final, dict) else None
         final_verification = final_content.get("verification") if isinstance(final_content, dict) else None
@@ -2272,10 +2323,18 @@ def assemble_report_document(
         ) if integrated_partial else (
             "No final integrated report has been generated. Completed research stages are preserved below."
             if locale == EN else
-            "尚未生成最终综合报告，以下保留已完成的研究阶段。"
+            "尚未產生最終綜合報告，以下保留已完成的研究階段。"
             if locale == ZH_HANT else
             "尚未生成最终综合报告，以下保留已完成的研究阶段。"
         )
+        if integrated_partial and (readiness.coverage or {}).get("complete") is True:
+            message = ("The report covers the research questions. Final verification is pending."
+                       if locale == EN else "本稿已涵蓋研究問題，仍待完成核驗。" if locale == ZH_HANT
+                       else "本稿已覆盖研究问题，仍待完成核验。")
+            if isinstance(final_verification, dict) and final_verification.get("claim_integrity_passed") is False:
+                message += (" The factual claims still require verification against the sources." if locale == EN
+                            else "其中的事實聲明仍需與原件核對。" if locale == ZH_HANT
+                            else "其中的事实声明仍需与原件核对。")
         status_nodes = [ReportNode("quote", message)]
         mode = final_content.get("mode") if isinstance(final_content, dict) else ""
         if mode == "deterministic-only":
@@ -2300,7 +2359,29 @@ def assemble_report_document(
                 step = (f"Resume from {labels[0]}." if locale == EN else
                         f"請從{labels[2]}繼續。" if locale == ZH_HANT else f"请从{labels[1]}继续。")
                 status_nodes.append(ReportNode("paragraph", step))
+        if not include_technical and readiness.coverage is None and semantic_missing_sections:
+            pending = (", " if locale == EN else "、").join(
+                _localized_section_title(key, locale) for key in semantic_missing_sections)
+            summary = (
+                f"Verified qualitative analysis is still missing for {pending}. Continue the existing research task to add these findings."
+                if locale == EN else
+                f"以下定性分析尚未形成可核驗結論：{pending}。請繼續原研究任務補齊這些判斷。"
+                if locale == ZH_HANT else
+                f"以下定性分析尚未形成可核验结论：{pending}。请继续原研究任务补齐这些判断。"
+            )
+            add_section(
+                "research-content-gaps",
+                "Research still needed" if locale == EN else "尚待補全的研究內容" if locale == ZH_HANT else "尚待补全的研究内容",
+                (ReportNode("paragraph", summary, role="notice"),),
+                role="notice",
+                materiality="non_material",
+                is_substantive=False,
+                completeness="incomplete",
+            )
         add_section("research-status", "Staged research" if locale == EN else "階段性研究" if locale == ZH_HANT else "阶段性研究", tuple(status_nodes))
+    elif status in {"", "completed"}:
+        message = "Research completed." if locale == EN else "研究已完成。"
+        add_section("research-status", status_title, (ReportNode("paragraph", message, role="notice"),))
 
     if isinstance(readiness.coverage, dict) and readiness.coverage.get("gaps"):
         coverage_labels = {
@@ -2380,15 +2461,22 @@ def assemble_report_document(
         content = financial.get("content") if isinstance(financial.get("content"), dict) else {}
         signal = _financial_change_to_explain(content, evidence) if not include_technical and isinstance(evidence, list) else None
         if signal is not None:
-            end, net_change, cash_change, identifiers = signal
+            end, newest, changes, identifiers, bank = signal
             links = original_page_links(identifiers)
-            net, cash = format_percent(net_change), format_percent(cash_change)
-            text = (f"Through {end}, net income changed {net} year over year and operating cash flow changed {cash}."
-                    if locale == EN else f"截至 {end}，淨利潤同比變動 {net}，經營現金流同比變動 {cash}。"
-                    if locale == ZH_HANT else f"截至 {end}，净利润同比变动 {net}，经营现金流同比变动 {cash}。")
-            follow = ("To establish the cause, reconcile net income to operating cash flow and check the receivables, inventories, and payables movements for the same period."
-                      if locale == EN else "要確認原因，請核對同期淨利潤調節至經營現金流的附註，以及應收、存貨與應付項目的變動。"
-                      if locale == ZH_HANT else "要确认原因，请核对同期净利润调节至经营现金流的附注，以及应收、存货与应付项目的变动。")
+            labels = {"revenue": ("revenue", "營業收入", "营业收入"), "net_income": ("net income", "淨利潤", "净利润"),
+                      "operating_cash_flow": ("operating cash flow", "經營現金流", "经营现金流")}
+            loc = 0 if locale == EN else 1 if locale == ZH_HANT else 2
+            figures = (", " if locale == EN else "、").join(f"{labels[key][loc]} {format_percent(value)}" for key, value in changes)
+            text = (f"Through {end}, year-over-year changes were {figures}.",
+                    f"截至 {end}，同比變動為{figures}。", f"截至 {end}，同比变动为{figures}。")[loc]
+            if newest > end:
+                text += (f" The {newest} data do not yet support the same comparison.",
+                         f" {newest} 的資料尚不足以做同口徑比較。", f" {newest} 的数据尚不足以做同口径比较。")[loc]
+            follow = (("In the next filing, check whether net interest income, fees or credit costs explain the change.",
+                       "下期請核對利息淨收入、手續費與信用成本能否解釋變動。", "下期请核对利息净收入、手续费与信用成本能否解释变动。") if bank else
+                      ("To establish the cause and whether it can persist, check the next filing's cash-flow reconciliation and changes in receivables, inventory and payables.",
+                       "要確認原因及能否持續，下期請核對現金流調節附註和應收、存貨與應付項目的變動。",
+                       "要确认原因及能否持续，下期请核对现金流调节附注和应收、存货与应付项目的变动。"))[loc]
             add_section("company-financial-change", "Key financial change" if locale == EN else "主要財務變化" if locale == ZH_HANT else "主要财务变化",
                 (ReportNode("paragraph", " ".join(filter(None, (text, links))), source_ids=identifiers), ReportNode("paragraph", follow)),
                 evidence_ids=identifiers)
@@ -2415,7 +2503,9 @@ def assemble_report_document(
             if isinstance(item, dict) and item.get("evidence_id")
         )) if isinstance(evidence, list) else ()
         try:
-            metric_nodes, balance_nodes = _financial_nodes(content, locale, show_comparison_base=bool(intensity))
+            metric_nodes, balance_nodes = _financial_nodes(content, locale, show_comparison_base=bool(intensity),
+                opening_period=signal[0] if signal else None,
+                opening_concepts=frozenset(key for key, _ in signal[2]) if signal else frozenset())
         except Exception:
             metric_nodes, balance_nodes = (), ()
             diagnostics.append(DeliveryDiagnostic("section_projection_failed", "presentation", "financial-overview"))
@@ -2754,6 +2844,7 @@ def assemble_report_document(
         generated_placeholder = (
             not used_stage_fallback
             and raw_source_value in (None, "", [], {})
+            and display_report.get(key, raw_source_value) in (None, "", [], {})
             and key in {
                 "executive_summary", "claims", "business_model", "financial_quality",
                 "balance_sheet", "competitive_position", "growth_opportunities",
@@ -2761,7 +2852,7 @@ def assemble_report_document(
                 "leading_indicators", "unresolved_questions",
             }
         )
-        if generated_placeholder and readiness.coverage is not None:
+        if generated_placeholder and (readiness.coverage is not None or not include_technical and final is not None):
             continue
         section_record = validation_record_for_section(key)
         role, source_ids, materiality_level, completeness = section_content_metadata(
@@ -2853,10 +2944,11 @@ def assemble_report_document(
         title = "Evidence Sources" if locale == EN else "證據來源" if locale == ZH_HANT else "证据来源"
         source_nodes: list[ReportNode] = []
         for source in sources:
-            locators = "; ".join(source.locators)
-            label = source.title + (f" ({locators})" if locators and locale == EN else f"（{locators}）" if locators else "")
-            if source.url.startswith(("https://", "http://")):
-                label = f"[{label}]({source.url})"
+            label = source_link(source.title, source.url)
+            if source.locators:
+                locations = " · ".join(locator_links(locator, source.url, locator)
+                                       for locator in source.locators)
+                label = f"{label} · {locations}"
             source_nodes.append(ReportNode(
                 "list_item",
                 label,
@@ -2955,7 +3047,7 @@ def assemble_report_document(
         code = flow.get('diagnostic_code') if isinstance(flow, dict) else None
         if isinstance(code, str) and re.fullmatch(r'(?:MODEL|ASSERTION)_[A-Z0-9_]{1,80}', code):
             flow_diagnostics[str(result.get('stage_id') or '')] = code
-    if (pending_verification_item_count or saved_judgments or flow_diagnostics) and (not intensity or include_technical):
+    if (pending_verification_item_count and not intensity) or (include_technical and (pending_verification_item_count or saved_judgments or flow_diagnostics)):
         summary_title = (
             "Verification Summary" if locale == EN else
             "核驗摘要" if locale == ZH_HANT else
@@ -2969,7 +3061,7 @@ def assemble_report_document(
             if locale == ZH_HANT else
             f"{pending_verification_item_count} 项内容待核验，涉及 {pending_verification_chapter_count} 个章节。"
         )
-        summary_nodes = [ReportNode("paragraph", summary_text, role="notice", materiality="non_material")]
+        summary_nodes = [ReportNode("paragraph", summary_text, role="notice", materiality="non_material")] if pending_verification_item_count else []
         if saved_judgments:
             supported = sum(state == 'supported' for state in saved_judgments.values())
             contradicted = sum(state == 'contradicted' for state in saved_judgments.values())
@@ -2977,7 +3069,7 @@ def assemble_report_document(
                 if locale == EN else f"已存來源判定：{supported} 項有支持，{contradicted} 項有衝突；不是財務事實或研究義務完成數。"
                 if locale == ZH_HANT else f"已存来源判定：{supported} 项有支持，{contradicted} 项有冲突；不是财务事实或研究义务完成数。")
             summary_nodes.append(ReportNode('paragraph', judgment_text, role='notice', materiality='non_material'))
-        if flow_diagnostics:
+        if include_technical and flow_diagnostics:
             prefix = 'Verification preparation/transport reasons: ' if locale == EN else '核驗準備／傳輸原因：' if locale == ZH_HANT else '核验准备／传输原因：'
             summary_nodes.append(ReportNode('paragraph', prefix + ', '.join(sorted(set(flow_diagnostics.values()))),
                                            role='notice', materiality='non_material'))
@@ -3057,8 +3149,9 @@ def assemble_report_document(
         if corrections:
             add_section("source-corrections", ("Source corrections", "來源更正", "来源更正")[loc],
                         corrections, is_substantive=False)
-        priority = {"company-financial-change": -1, "independent-review-status": 0, "executive_summary": 1, "thesis": 2,
-                    "invalidation_conditions": 3, "review-corrections-impact": 4}
+        priority = {"report-identity": -3, "research-status": -2, "company-financial-change": -1,
+                    "executive_summary": 0, "thesis": 1,
+                    "invalidation_conditions": 2, "leading_indicators": 3, "review-corrections-impact": 4}
         blocks.sort(key=lambda section: priority.get(section.section_id, 5))
 
     readiness = ReadinessView(
@@ -3154,7 +3247,7 @@ def _render_blocks(nodes: tuple[ReportNode, ...], language: str = EN) -> str:
             html.append("<ul class=\"list\">" + "".join(f"<li>{item}</li>" for item in items) + "</ul>")
             items = []
         if node.kind == "heading":
-            level = min(6, max(2, node.level))
+            level = min(6, max(1, node.level))
             html.append(f"<h{level}>{_inline(node.text)}{_verification_marker_html(node, language)}</h{level}>")
         elif node.kind == "paragraph":
             marker = _verification_marker_html(node, language)
@@ -3212,7 +3305,8 @@ def render_html(document: ReportDocument) -> str:
             count = sum(node.kind == "list_item" for node in section.nodes)
             body = f'<details><summary>{escape(section.title)} ({count})</summary>{body}</details>'
         return f'<section id="{escape(section.section_id, quote=True)}">{body}</section>'
-    visible = [section for section in document.sections if section.is_visible]
+    identity = next((section for section in document.sections if section.section_id == "report-identity"), None)
+    visible = [section for section in document.sections if section.is_visible and section is not identity]
     if document.research_intensity:
         sections = "".join(section_html(section) for section in visible if section.section_id not in READING_DETAILS_SECTIONS)
         details = "".join(section_html(section) for section in visible if section.section_id in READING_DETAILS_SECTIONS)
@@ -3222,38 +3316,7 @@ def render_html(document: ReportDocument) -> str:
             sections += f"<details><summary>{escape(label)}</summary>{details}</details>"
     else:
         sections = "".join(section_html(section) for section in visible)
-    title = document.company_name or ("OpenThesis Research Report" if document.language == EN else "OpenThesis 研究报告")
-    status = document.run_digest.run_status.casefold()
-    status_allows_complete = not status or status == "completed"
-    complete = (
-        document.readiness.complete
-        and document.run_digest.final_report_available
-        and status_allows_complete
-    )
-    status = (
-        "Long-term company research" if complete
-        else "Staged research" if document.run_digest.artifact_count
-        else "No usable research report"
-    ) if document.language == EN else (
-        "长期公司研究" if complete
-        else "阶段性研究" if document.run_digest.artifact_count
-        else "研究尚未形成可用报告"
-    )
-    if document.research_intensity == "brief":
-        status = "Research brief" if document.language == EN else "研究簡報" if document.language == ZH_HANT else "研究简报"
-    disclaimer = (
-        "This report is research assistance, not investment advice or a trade instruction."
-        if document.language == EN
-        else "本报告用于研究辅助，不构成投资建议或交易指令。"
-    )
-    header = (
-        '<header class="hero">'
-        f'<div class="eyebrow">{escape(status)}</div>'
-        f'<h1>{escape(title)}</h1>'
-        f'<div class="meta">{escape("Research run" if document.language == EN else "研究运行")}: '
-        f'<code>{escape(document.run_id)}</code></div>'
-        f'<div class="notice">{escape(disclaimer)}</div>'
-        '</header>'
-    )
+    title = identity.title if identity is not None else document.company_name
+    header = f'<header class="hero">{_render_blocks(identity.nodes, document.language)}</header>' if identity else ""
     return _document(title, header + f"<main>{sections}</main>", document.language)
 

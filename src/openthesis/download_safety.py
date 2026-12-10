@@ -20,6 +20,10 @@ class UnsafeDisclosurePayload(ValueError):
     """The downloaded bytes are not safe to enter the filing cache."""
 
 
+class IncompletePdfPayload(UnsafeDisclosurePayload):
+    """A PDF transfer ended before its trailer and may be retried once."""
+
+
 def store_immutable_payload(
     target: Path,
     payload: bytes,
@@ -60,6 +64,9 @@ def store_immutable_stream(
     stem = target.stem or "disclosure"
     limit = max(1, int(maximum_bytes))
     block_size = max(4096, min(4 * 1024 * 1024, int(chunk_size)))
+    # A buffered HTTP read may wait for the entire block on a slow filing.
+    # Read available bytes so progress checks can renew the active lease.
+    read_block = getattr(source, "read1", source.read) if cancel_check else source.read
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -74,7 +81,7 @@ def store_immutable_stream(
             while True:
                 if cancel_check is not None and cancel_check():
                     raise InterruptedError("disclosure download cancelled")
-                chunk = source.read(block_size)
+                chunk = read_block(block_size)
                 if not chunk:
                     break
                 if not isinstance(chunk, bytes):
@@ -89,8 +96,10 @@ def store_immutable_stream(
                 handle.write(chunk)
             if total == 0:
                 raise UnsafeDisclosurePayload("empty disclosure payload")
-            if require_pdf and (prefix != b"%PDF-" or b"%%EOF" not in tail):
-                raise UnsafeDisclosurePayload("downloaded content is not a complete PDF")
+            if require_pdf and prefix != b"%PDF-":
+                raise UnsafeDisclosurePayload("downloaded content is not a PDF")
+            if require_pdf and b"%%EOF" not in tail:
+                raise IncompletePdfPayload("PDF transfer ended before its trailer")
             handle.flush()
             os.fsync(handle.fileno())
         digest = digest_state.hexdigest()

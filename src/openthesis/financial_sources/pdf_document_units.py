@@ -9,7 +9,8 @@ from pathlib import Path
 import tempfile
 import time
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..disclosure_index import cached_page_texts, remember_page_texts
@@ -28,6 +29,7 @@ class PdfDocumentContext:
     diagnostic_code: str = ""
     completed_pages: int = 0
     worker_diagnostics: tuple[dict[str, Any], ...] = ()
+    timings: dict[str, float | int] = field(default_factory=dict)
 
 
 def _document_context_from_texts(texts) -> PdfDocumentContext:
@@ -81,6 +83,56 @@ def _text_window_worker(path, start, stop, alternate=False):
     return tuple(texts)
 
 
+@dataclass(frozen=True, slots=True)
+class _TextWindowWorker:
+    path: str
+    alternate: bool
+
+    def open_session(self):
+        return _TextWindowSession(self.path, self.alternate)
+
+
+class _TextWindowSession:
+    def __init__(self, path, alternate):
+        self.alternate = alternate
+        self.stream = None
+        if alternate:
+            import pypdf
+            self.stream = open(path, "rb")
+            try:
+                self.document = pypdf.PdfReader(self.stream)
+            except BaseException:
+                self.stream.close()
+                raise
+        else:
+            import pypdfium2
+            self.document = pypdfium2.PdfDocument(path)
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+        else:
+            self.document.close()
+
+    def __call__(self, window, context):
+        if context.get("page_count"):
+            return len(self.document.pages) if self.alternate else len(self.document)
+        if self.alternate:
+            return tuple(str(self.document.pages[number - 1].extract_text() or "") for number in window.pages)
+        texts = []
+        for number in window.pages:
+            page = self.document[number - 1]
+            try:
+                text = page.get_textpage()
+                try:
+                    texts.append(str(text.get_text_bounded() or ""))
+                finally:
+                    text.close()
+            finally:
+                page.close()
+        return tuple(texts)
+
+
 def _load_text_window(directory, identity, start, stop):
     try:
         data = json.loads((directory / f"{identity}-{start}-{stop}.json").read_text(encoding="utf-8"))
@@ -119,49 +171,74 @@ def _checkpointed_context(path, directory, source_hash, *, cancel_check, deadlin
     Source bytes are hashed by the ingestion caller before admission. No
     partial text pass is mistaken for a full-document unit declaration scan.
     """
+    from ..financial_checkpoint import PdfWindow, PdfWorkerSession, WorkerIsolationUnavailable
+    from ..pdf_worker import PdfWorkerFailure
+
+    def stopped():
+        return time.monotonic() >= deadline or (cancel_check is not None and cancel_check())
+
+    def invoke(session, window, *, alternate=False, count=False):
+        try:
+            return session.invoke_window(window, min(worker_timeout, max(.05, deadline - time.monotonic())),
+                {"page_count": count}, stopped, operation="page_count" if count else "text_window",
+                backend="pypdf" if alternate else "pdfium", diagnostic_callback=diagnostics.append), None
+        except (WorkerIsolationUnavailable, PdfWorkerFailure, TimeoutError, CancelledError) as error:
+            if isinstance(error, CancelledError):
+                return None, "PDFIUM_WORKER_CANCELLED"
+            if isinstance(error, WorkerIsolationUnavailable):
+                return None, "PDFIUM_WORKER_START_FAILED"
+            return None, getattr(error, "code", "PDFIUM_WORKER_ERROR")
+
     identity = hashlib.sha256((source_hash + ':native-text-windows-v1').encode()).hexdigest()
     diagnostics = []
-    def invoke(worker, *args, operation, alternate=False, page_range=None):
-        return _run_pdfium_isolated(worker, *args, timeout_seconds=min(worker_timeout, max(.05, deadline - time.monotonic())),
-            cancel_check=cancel_check, diagnostic_callback=diagnostics.append, operation=operation,
-            backend="pypdf" if alternate else "pdfium", page_range=page_range)
-    count, error = invoke(_page_count_worker, path, operation="page_count")
-    alternate = False
-    if error and error not in {"PDFIUM_WORKER_CANCELLED", "PDFIUM_WORKER_START_FAILED"}:
-        count, error = invoke(_page_count_worker, path, True, operation="page_count", alternate=True)
-        alternate = not error
-    if error or type(count) is not int or count <= 0:
-        return PdfDocumentContext(diagnostic_code=_context_error(error), worker_diagnostics=tuple(diagnostics))
     texts = []
-    for start in range(0, count, 16):
-        stop = min(count, start + 16)
-        window = _load_text_window(directory, identity, start, stop)
-        if window is None:
-            if cancel_check and cancel_check():
-                return PdfDocumentContext(diagnostic_code="DOCUMENT_CONTEXT_CANCELLED", completed_pages=len(texts), worker_diagnostics=tuple(diagnostics))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return PdfDocumentContext(diagnostic_code="document_context_slice_exhausted_resumable", completed_pages=len(texts), worker_diagnostics=tuple(diagnostics))
-            window, error = invoke(_text_window_worker, path, start, stop, alternate,
-                operation="text_window", alternate=alternate, page_range=[start + 1, stop])
-            if error and not alternate and error not in {"PDFIUM_WORKER_CANCELLED", "PDFIUM_WORKER_START_FAILED"} and deadline > time.monotonic():
-                # A different existing parser is a legitimate changed recovery
-                # path, not a repeat of an unknown model submission.
-                window, error = invoke(_text_window_worker, path, start, stop, True,
-                    operation="text_window", alternate=True, page_range=[start + 1, stop])
-            if error or not isinstance(window, (list, tuple)) or len(window) != stop - start:
-                code = ("DOCUMENT_CONTEXT_CANCELLED" if error == "PDFIUM_WORKER_CANCELLED" else
-                    "document_context_slice_exhausted_resumable" if error == "PDFIUM_WORKER_TIMEOUT" and time.monotonic() >= deadline else
-                    _context_error(error))
-                return PdfDocumentContext(diagnostic_code=code, completed_pages=len(texts), worker_diagnostics=tuple(diagnostics))
-            _save_text_window(directory, identity, start, stop, window)
-        texts.extend(window)
-        if progress:
-            progress(start // 16 + 1, (count + 15) // 16, 'text-checkpointed')
+    timings = {"text_checkpoint_read_seconds": 0.0, "text_checkpoint_write_seconds": 0.0,
+               "text_new_pages": 0, "text_reused_pages": 0}
+    blocked = {"PDFIUM_WORKER_CANCELLED", "PDFIUM_WORKER_START_FAILED"}
+    with ExitStack() as sessions:
+        readers = {alternate: sessions.enter_context(PdfWorkerSession(
+            _TextWindowWorker(path, alternate), startup_timeout_seconds=worker_timeout)) for alternate in (False, True)}
+        alternate = False
+        first = PdfWindow(0, (1,))
+        count, error = invoke(readers[False], first, count=True)
+        if error and error not in blocked and not stopped():
+            count, error = invoke(readers[True], first, alternate=True, count=True)
+            alternate = not error
+        if error or type(count) is not int or count <= 0:
+            code = ("document_context_slice_exhausted_resumable" if time.monotonic() >= deadline
+                    and not (cancel_check and cancel_check()) else _context_error(error))
+            return PdfDocumentContext(diagnostic_code=code, worker_diagnostics=tuple(diagnostics), timings=timings)
+        for start in range(0, count, 16):
+            stop = min(count, start + 16)
+            started = time.monotonic()
+            window = _load_text_window(directory, identity, start, stop)
+            timings["text_checkpoint_read_seconds"] += time.monotonic() - started
+            if window is None:
+                if stopped():
+                    error = "PDFIUM_WORKER_CANCELLED"
+                else:
+                    unit = PdfWindow(start // 16, tuple(range(start + 1, stop + 1)))
+                    window, error = invoke(readers[alternate], unit, alternate=alternate)
+                    if error and not alternate and error not in blocked and not stopped():
+                        window, error = invoke(readers[True], unit, alternate=True)
+                if error or not isinstance(window, (list, tuple)) or len(window) != stop - start:
+                    code = ("document_context_slice_exhausted_resumable" if time.monotonic() >= deadline
+                            and not (cancel_check and cancel_check()) else _context_error(error))
+                    return PdfDocumentContext(diagnostic_code=code, completed_pages=len(texts),
+                                              worker_diagnostics=tuple(diagnostics), timings=timings)
+                started = time.monotonic()
+                _save_text_window(directory, identity, start, stop, window)
+                timings["text_checkpoint_write_seconds"] += time.monotonic() - started
+                timings["text_new_pages"] += len(window)
+            else:
+                timings["text_reused_pages"] += len(window)
+            texts.extend(window)
+            if progress:
+                progress(stop, count, 'text-checkpointed')
     remember_page_texts(path, texts)
     from dataclasses import replace
     result = _document_context_from_texts(texts)
-    return replace(result, worker_diagnostics=tuple(diagnostics),
+    return replace(result, worker_diagnostics=tuple(diagnostics), timings=timings,
         diagnostic_code="DOCUMENT_CONTEXT_OCR_REQUIRED" if not any(text.strip() for text in texts) else "")
 
 

@@ -14,6 +14,7 @@ import re
 import time
 
 from .domain import EvidenceRef
+from .financial_sources.pdf_words import statement_page_words
 from .financial_contracts import CandidateBatch, FactCandidate, STATEMENT_FOR, fact_row_evidence_ids
 from .financial_taxonomy import (
     cost_row_concept, cost_row_is_non_amount, cost_row_mentions,
@@ -117,8 +118,7 @@ def _reread_worker(subject, filing, refs, original_rules):
             if page > len(pdf.pages):
                 diagnostics.append("CELL_REPAIR_PAGE_UNAVAILABLE")
                 continue
-            rows = _positioned_pdf_rows(pdf.pages[page - 1].extract_words(
-                keep_blank_chars=False, use_text_flow=False) or [])
+            rows = _positioned_pdf_rows(statement_page_words(pdf.pages[page - 1]))
             # Use the same host-owned logical-row geometry as extraction.
             # A model hint cannot invent a join: matching happens under the
             # original rules, before its document-local alias is introduced.

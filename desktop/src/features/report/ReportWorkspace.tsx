@@ -139,6 +139,7 @@ type ReportCopy = {
   reportRecoveryResumeStages: string;
   reportRecoveryCompleteSections: string;
   reportNoSubstantiveContent: string;
+  reportResearchInProgress: string;
   reportMaterialsReadyContinue: string;
   reportSectionLabels: Record<string, string>;
   reportStageLabels: Record<string, string>;
@@ -162,8 +163,11 @@ function nextZoom(current: number, delta: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number((current + delta).toFixed(1))));
 }
 
-export function stripReportPreamble(markdown: string): string {
+export function stripReportPreamble(markdown: string, company?: string, ticker?: string): string {
   const lines = markdown.split(/\r?\n/);
+  if (company && (lines[0] === `# ${company}` || (ticker && lines[0] === `# ${company} · ${ticker}`))) {
+    return lines.slice(1).join("\n").trimStart();
+  }
   if (!["# OpenThesis 长期公司研究", "# OpenThesis Long-term Company Research"].includes(lines[0]?.trim())) {
     return markdown;
   }
@@ -176,7 +180,7 @@ export function stripReportPreamble(markdown: string): string {
   return lines.slice(cursor).join("\n");
 }
 
-export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynthesis, onRetryGrowth, onRetryRecoveryStage, onRevalidateSaved, onReviewSaved, onRetryFinancials, onRebuildFinancials, onRefreshFinancialReport, onConfigureCloud, onApproveBudgetGaps, suppressResearchActions = false, taskAction }: { report: ResearchReport; copy: ReportCopy; onRetryModelStages?: () => Promise<void>; onRetrySynthesis?: (model?: ModelSelection) => Promise<void>; onRetryGrowth?: () => Promise<void>; onRetryRecoveryStage?: (target: RecoveryStageTarget, model: ModelSelection, planHash: string, confirmNewAttempt?: boolean) => Promise<void>; onRevalidateSaved?: () => Promise<void>; onReviewSaved?: () => Promise<void>; onRetryFinancials?: () => Promise<void>; onRebuildFinancials?: () => Promise<void>; onRefreshFinancialReport?: () => Promise<void>; onConfigureCloud?: () => void; onApproveBudgetGaps?: (runId: string, planDigest: string, gapIds: string[], adaptiveChoice?: "keep" | "remove") => Promise<void>; suppressResearchActions?: boolean; taskAction?: { label: string; open: () => void } }) {
+export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynthesis, onRetryGrowth, onRetryRecoveryStage, onRevalidateSaved, onReviewSaved, onRetryFinancials, onRebuildFinancials, onRefreshFinancialReport, onConfigureCloud, onApproveBudgetGaps, suppressResearchActions = false, taskAction }: { report: ResearchReport; copy: ReportCopy; onRetryModelStages?: () => Promise<void>; onRetrySynthesis?: (model?: ModelSelection) => Promise<void>; onRetryGrowth?: () => Promise<void>; onRetryRecoveryStage?: (target: RecoveryStageTarget, model: ModelSelection, planHash: string, confirmNewAttempt?: boolean) => Promise<void>; onRevalidateSaved?: () => Promise<void>; onReviewSaved?: () => Promise<void>; onRetryFinancials?: () => Promise<void>; onRebuildFinancials?: () => Promise<void>; onRefreshFinancialReport?: () => Promise<void>; onConfigureCloud?: () => void; onApproveBudgetGaps?: (runId: string, planDigest: string, gapIds: string[], adaptiveChoice?: "keep" | "remove") => Promise<void>; suppressResearchActions?: boolean; taskAction?: { label: string; open: () => void; inProgress?: boolean } }) {
   const [displayedReport, setDisplayedReport] = useState(report);
   const [zoom, setZoom] = useState(1);
   const [technical, setTechnical] = useState(false);
@@ -198,7 +202,8 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
   const reportReadGeneration = useRef(0);
   const displayedRunId = useRef(report.run_id);
   const [reviewRequest, setReviewRequest] = useState<"requesting" | "queued" | "error" | "">("");
-  const reportBody = stripReportPreamble(displayedReport.reading_body ?? displayedReport.markdown);
+  const reportBody = stripReportPreamble(displayedReport.reading_body ?? displayedReport.markdown,
+    displayedReport.company_name, displayedReport.ticker);
   const reviewLanguage = displayedReport.report_language;
   const reviewCopy = reviewLanguage === "en"
     ? { action: "Run independent AI review", queued: "Independent review queued", error: "Could not queue the review", details: "Sources and corrections" }
@@ -732,7 +737,9 @@ export function ReportWorkspace({ report, copy, onRetryModelStages, onRetrySynth
           ? onApproveBudgetGaps(displayedReport.run_id, planDigest, gapIds, adaptiveChoice)
           : onApproveBudgetGaps(displayedReport.run_id, planDigest, gapIds) : undefined}
         disabled={retryState === "retrying"} />}
-      {noSubstantiveReport ? (
+      {noSubstantiveReport && taskAction?.inProgress ? (
+        <section className="report-no-content" role="status"><p>{copy.reportResearchInProgress}</p></section>
+      ) : noSubstantiveReport ? (
         <section className="report-no-content" role="alert">
           <h3>{reportStatus?.text ?? copy.reportReadinessActionRequired}</h3>
           <p>{resumeRestoredResearch ? copy.reportMaterialsReadyContinue : copy.reportNoSubstantiveContent}</p>

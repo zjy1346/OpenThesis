@@ -24,7 +24,7 @@ from ..resilience.contracts import plain_json_value
 from .model_format import proven_format_rejection, proven_rate_rejection, rejection_retry_after
 from .model_output import (
     ModelOutputContract, field_repair_prompt, output_repair_prompt,
-    repairable_fields, repairable_output, normalize_stage_output,
+    repairable_fields, repairable_output, normalize_stage_output, independent_role_outputs,
     response_refused,
 )
 from ..research_claim_repair import ClaimRepairContract
@@ -45,6 +45,9 @@ def _incomplete_output(candidate: Any) -> bool:
     if response_refused(candidate) or isinstance(candidate, dict) and candidate.get("_response_error") == "provider_refusal":
         return False
     meta = candidate.get("_response_meta", {}) if isinstance(candidate, dict) else {}
+    repair = candidate.get("_cutoff_repair") if isinstance(candidate, dict) else None
+    if isinstance(repair, dict) and repair.get("remaining") == [] and not candidate.get("_output_incomplete"):
+        return False
     return isinstance(meta, dict) and str(meta.get("finish_reason") or "").casefold() in {
         "length", "max_tokens", "max_output_tokens"}
 
@@ -185,11 +188,12 @@ class ModelStageRequest:
     def decode_candidate(self, candidate):
         # Only run AFTER the exact received body has been durably journaled.
         # Local decoding failure must never erase a paid reply or resend it.
-        if not self.reference_bindings:
+        projected = independent_role_outputs(candidate, self.output_contract)
+        if not self.reference_bindings and projected is candidate:
             return candidate
         from .reference_aliases import decode_references
         from .responses import ModelResponse
-        decoded = decode_references(candidate, dict(self.reference_bindings))
+        decoded = decode_references(projected, dict(self.reference_bindings)) if self.reference_bindings else projected
         return (ModelResponse(decoded, candidate.receipt, candidate.diagnostics)
                 if isinstance(candidate, ModelResponse) else decoded)
 
@@ -279,7 +283,9 @@ class ModelStageExecutor:
                                 requested = options["thinking"]
                                 critical = any(key in request.stage_id for key in (
                                     "financial", "counter", "skeptic", "synthes", "assertion"))
-                                inexpensive = format_compensation or output_repair or field_patch or claim_plan
+                                inexpensive = (format_compensation or output_repair or field_patch or claim_plan or
+                                    options.get("question_packets") and (request.stage_id in {"financial-analyst", "business-analyst"}
+                                                                       or request.purpose == "section_delivery"))
                                 level = (("high" if critical and not inexpensive else "low")
                                          if requested == "auto" else requested)
                                 provider = provider.for_thinking(requested, level)
@@ -327,8 +333,14 @@ class ModelStageExecutor:
                                         if claim_plan is not None else
                                         field_repair_prompt(request.user_prompt, request.output_contract, field_patch) if field_patch else
                                         output_repair_prompt(request.user_prompt) if output_repair else request.user_prompt)
-                                    check_budget(assess(effective_prompt, provider, json_mode=json_mode,
-                                        allowance=output_recovery_budget if output_repair and output_recovery_budget else request.max_output_tokens))
+                                    actual = assess(effective_prompt, provider, json_mode=json_mode,
+                                        allowance=output_recovery_budget if output_repair and output_recovery_budget else request.max_output_tokens)
+                                    check_budget(actual)
+                                    if (field_patch and (options or {}).get("question_packets")
+                                            and (request.stage_id in {"business-analyst", "financial-analyst"} or _incomplete_output(candidate))
+                                            and actual["checked_bytes"] >= assess(request.user_prompt, provider, json_mode=json_mode)["checked_bytes"]):
+                                        raise ProviderError("The complete field question is not smaller than the failed request",
+                                                            code="MODEL_FIELD_REPAIR_NOT_SMALLER", not_sent=True)
                                     if self.request_journal is not None:
                                         self.request_journal.note_preparation(queue_seconds, max(0, time.monotonic() - preparation_at))
                                         self.request_journal.record_wire_diagnostics(request.system_prompt, effective_prompt,
@@ -395,13 +407,14 @@ class ModelStageExecutor:
                             else:
                                 raise
                         candidate = request.decode_candidate(candidate)
+                        targeted_cutoff = bool((getattr(self.request_journal, "research_options", None) or {}).get("targeted_cutoff"))
                         if _incomplete_output(candidate):
                             # Preserve closed objects for targeted continuation.
                             # Only a cutoff with no usable structure can use the
                             # one separately journalled larger delivery below;
                             # it still shares all run/incident/route limits.
                             candidate = _mark_incomplete_output(candidate)
-                            output_recovery_budget = _empty_length_recovery_budget(candidate, request)
+                            output_recovery_budget = None if targeted_cutoff else _empty_length_recovery_budget(candidate, request)
                             if (output_recovery_budget is not None and self.request_journal is not None
                                     and not single_attempt and request.json_mode
                                     and callable(getattr(self.provider, "generate_once", None))
@@ -433,22 +446,31 @@ class ModelStageExecutor:
                         except Exception as repair_error:
                             candidate = {**candidate, "_field_repair": {
                                 "state": "pending", "code": _repair_failure_code(repair_error)}}
-                        if (fields and self.request_journal is not None and not single_attempt
-                                and request.json_mode and not _incomplete_output(candidate)
+                        attempted_fields = set()
+                        while (fields and self.request_journal is not None and not single_attempt
+                                and request.json_mode and (not _incomplete_output(candidate) or targeted_cutoff)
                                 and callable(getattr(self.provider, "generate_once", None))):
                             try:
-                                repair_bytes = (len(request.system_prompt.encode("utf-8"))
-                                    + len(field_repair_prompt(request.user_prompt, request.output_contract,
-                                                            fields).encode("utf-8")))
+                                attempted_fields.update(fields)
+                                observe = getattr(self.request_journal, "observe_base_candidate", None)
+                                if callable(observe) and request_scope:
+                                    observe(*request_scope, candidate)
                                 if exceeds_input(field_repair_prompt(request.user_prompt, request.output_contract, fields)):
                                     raise ProviderError("Complete field repair needs a larger model context",
                                                         code="MODEL_FIELD_REPAIR_CONTEXT_REQUIRED")
                                 candidate = self.request_journal.recover_fields(request,
                                     lambda *, target_fields=fields: scheduled_call(
                                         request.json_mode, field_patch=target_fields), request_scope)
+                                if not request.output_contract.continue_missing:
+                                    break
+                                remaining = repairable_fields(candidate, request.output_contract)
+                                if attempted_fields.intersection(remaining):
+                                    break
+                                fields = remaining
                             except Exception as repair_error:
                                 candidate = {**candidate, "_field_repair": {
                                     "state": "pending", "code": _repair_failure_code(repair_error), "targets": list(fields)}}
+                                break
                         candidate = normalize_stage_output(candidate, request.output_contract)
                         claim_plan = None
                         try:

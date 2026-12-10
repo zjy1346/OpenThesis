@@ -83,7 +83,7 @@ export function taskCapabilities(job: ResearchJob, language: Language) {
   const approval = !waiting || remoteUnknown || needsRequest ? null
     : job.vision_approval_pending ? "vision"
     : codes.includes("TASK_VISION_POLICY_CHANGED") ? "vision-settings"
-    : codes.some((value) => CONFIGURATION_FAILURE.test(value)) ? "model"
+    : codes.some((value) => CONFIGURATION_FAILURE.test(value) || value === "MODEL_BASE_NO_PROGRESS") ? "model"
     : hasBudgetApproval(job.call_plan) ? "budget"
     : codes.some((value) => /MODEL_(?:RUN_.*BUDGET|RUN_PLAN_REQUIRES_APPROVAL)/.test(value)) ? null
     : "continue";

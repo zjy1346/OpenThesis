@@ -233,7 +233,7 @@ impl ProviderStreamDecoder {
             .and_then(Value::as_object)
             .ok_or(INVALID_RESPONSE)?;
 
-        if let Some(text) = optional_string(delta, "content")? {
+        for text in visible_text_parts(delta.get("content"))? {
             self.append_content(text, activities)?;
         }
         self.append_reasoning_activity(delta, activities);
@@ -440,6 +440,26 @@ impl ProviderStreamDecoder {
     }
 }
 
+/// Chat-completion endpoints may send a string or typed message parts.
+/// Reasoning, tools and other channels never enter the visible answer.
+pub(crate) fn visible_text_parts(content: Option<&Value>) -> Result<Vec<&str>, &'static str> {
+    match content {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(text)) => Ok(vec![text.as_str()]),
+        Some(Value::Array(parts)) => {
+            let mut visible = Vec::new();
+            for part in parts {
+                match part.get("type").and_then(Value::as_str).ok_or(INVALID_RESPONSE)? {
+                    "text" | "output_text" => visible.push(part.get("text").and_then(Value::as_str).ok_or(INVALID_RESPONSE)?),
+                    _ => continue,
+                }
+            }
+            Ok(visible)
+        }
+        _ => Err(INVALID_RESPONSE),
+    }
+}
+
 fn optional_string<'a>(
     object: &'a Map<String, Value>,
     field: &str,
@@ -585,6 +605,19 @@ mod tests {
         assert_eq!(unknown.partial_content(), "still valid");
         assert_eq!(activities.len(), 1);
         assert_eq!(activities[0].kind, "content");
+    }
+
+    #[test]
+    fn sse_keeps_typed_visible_parts_in_order_through_finish() {
+        let mut decoder = ProviderStreamDecoder::new(StreamFormat::Sse);
+        let frame = json!({"choices":[{"index":0,"delta":{"content":[
+            {"type":"text","text":"first "},{"type":"reasoning","text":"private"},
+            {"type":"output_text","text":"answer"}]},"finish_reason":"length"}]});
+        decoder.push(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes()).unwrap();
+        assert_eq!(decoder.partial_content(), "first answer");
+        let result = decoder.finish().unwrap();
+        assert_eq!(result.pointer("/choices/0/message/content"), Some(&json!("first answer")));
+        assert_eq!(result.pointer("/choices/0/finish_reason"), Some(&json!("length")));
     }
 
     #[test]

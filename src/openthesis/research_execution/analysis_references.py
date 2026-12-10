@@ -95,6 +95,17 @@ def reference_registry(prior):
     return dict(sorted(registry.items()))
 
 
+def has_three_scenarios(prior, registry):
+    from ..research_coverage import ResearchCoverageContract
+    from .reference_aliases import RequestPathResolver
+    entries = [entry for entry in registry.values() if "scenarios" in entry["sections"]]
+    if not entries:
+        return False
+    lookup = RequestPathResolver(_source(prior))
+    return any(ResearchCoverageContract._scenario_cases(lookup.target(entry["path"])) == {"bear", "base", "bull"}
+               for entry in entries)
+
+
 def resolve_references(candidate: dict[str, Any], prior, *, assemble_existing=False) -> dict[str, Any]:
     result = deepcopy(candidate)
     refs = result.pop("analysis_refs", None)

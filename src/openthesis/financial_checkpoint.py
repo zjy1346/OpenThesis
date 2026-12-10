@@ -849,6 +849,7 @@ class PdfWorkerSession:
         self._worker_pid = None
         self._worker_diagnostics: dict[str, Any] = {}
         self._last_start_elapsed_seconds = 0.0
+        self._window_receipts: list[dict[str, Any]] = []
 
     def __enter__(self):
         return self
@@ -876,6 +877,9 @@ class PdfWorkerSession:
                     process.join(timeout=1.0)
             except (AssertionError, OSError, ValueError, TypeError):
                 pass
+            for receipt in self._window_receipts:
+                receipt["exit_code"] = process.exitcode
+            self._window_receipts.clear()
         if connection is not None:
             try:
                 connection.close()
@@ -964,13 +968,20 @@ class PdfWorkerSession:
             raise error
         raise PdfWorkerFailure(code, diagnostic)
 
-    def invoke_window(self, window, timeout_seconds, context, cancel_check=None):
+    def invoke_window(self, window, timeout_seconds, context, cancel_check=None, *,
+                      operation="table_window", backend="pdfplumber", diagnostic_callback=None):
         if timeout_seconds is None:
             timeout_seconds = self._startup_timeout_seconds
-        self._start(cancel_check=cancel_check)
+        from .pdf_worker import PdfWorkerFailure
+        try:
+            self._start(cancel_check=cancel_check)
+        except PdfWorkerFailure as error:
+            if diagnostic_callback is not None:
+                diagnostic_callback({**error.diagnostic, "backend": backend, "page_range": list(window.pages)})
+            raise
         started = time.monotonic()
         deadline = started + max(0.05, float(timeout_seconds))
-        diagnostic = {"operation": "table_window", "phase": "ready", "backend": "pdfplumber",
+        diagnostic = {"operation": operation, "phase": "ready", "backend": backend,
             "raw_error_code": "", "exception_type": "", "exit_code": None,
             "ready_received": True, "artifact_received": False,
             "page_range": list(window.pages), "worker_session_pid": self._worker_pid,
@@ -1023,6 +1034,10 @@ class PdfWorkerSession:
                 return value
         finally:
             diagnostic.setdefault("elapsed_seconds", round(time.monotonic() - started, 4))
+            if diagnostic_callback is not None:
+                if self._process is not None:
+                    self._window_receipts.append(diagnostic)
+                diagnostic_callback(diagnostic)
 
 
 def _invoke_worker(
@@ -1080,7 +1095,7 @@ def _invoke_worker(
 class PositionedPageStore:
     """Persist source-bound positioned words without parser interpretation state."""
 
-    EXTRACTION_CONTRACT_VERSION = "positioned-words-v1"
+    EXTRACTION_CONTRACT_VERSION = "positioned-words-v3-spread-baselines"
     EXTRACT_WORDS_OPTIONS = {"keep_blank_chars": False, "use_text_flow": False}
 
     def __init__(self, directory: Path, source_hash: str, backend_version: str):

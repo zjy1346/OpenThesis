@@ -93,7 +93,9 @@ class ModelFormatRecovery:
         if fields:
             return {path: digest({**common, "version": FIELD_REPAIR_VERSION,
                 "contract": request.output_contract.to_dict(), "path": path,
-                "present": path in proof, "value": proof.get(path)}) for path in fields}
+                "present": (path in proof if not request.output_contract.field_owners else
+                            request.output_contract.field_value(proof, path) is not None),
+                "value": request.output_contract.field_value(proof, path)}) for path in fields}
         if claim_plan is not None:
             from ..research_claim_repair import read_pointer
             contract = request.claim_repair_contract
@@ -105,7 +107,8 @@ class ModelFormatRecovery:
                 for target in claim_plan.targets}
         return {}
 
-    def _attempted_targets(self, request, stage_id, configuration, keys, *, claim_repair, wire_keys):
+    def _attempted_targets(self, request, stage_id, configuration, keys, *, claim_repair, wire_keys,
+                           request_id, original_digest):
         """Read verified journal identities; never trust answer control fields.
 
         A returned, independently journalled repair is not a new attempt just
@@ -114,11 +117,12 @@ class ModelFormatRecovery:
         repeatedly submit the same work on every restart.
         """
         if not keys:
-            return ()
+            return (), set()
         strategy = "model-text-claims" if claim_repair else "model-text-fields"
         verifier = "model-claim-candidate-v2" if claim_repair else "model-field-candidate-v2"
         anchor = format_target(stage_id, request.input_digest)
         attempted = set()
+        resumable_plans = set()
         with self.journal.store.connect() as db:
             plans = db.execute("""SELECT p.* FROM recovery_plans p
                 JOIN recovery_incidents i ON i.incident_id=p.incident_id
@@ -143,6 +147,13 @@ class ModelFormatRecovery:
                         raise RecoveryConflict("RECOVERY_REPAIR_HISTORY_CANDIDATE_INVALID")
                     payload = decoded["candidate"]
                     host_keys = payload.get("repair_target_keys")
+                    if (row["state"] == RecoveryState.FAILED_INTERNAL and saved["state"] == RecoveryState.VALIDATING
+                            and payload.get("request_id") == request_id and payload.get("original_digest") == original_digest
+                            and host_keys == keys):
+                        # A locally interrupted publication still has its paid
+                        # candidate. Only the identical plan may revalidate it.
+                        resumable_plans.add(plan.plan_id)
+                        continue
                     if host_keys is None:
                         # Older journals have no per-target key. Reconstruct
                         # only identities actually proved by their frozen
@@ -172,7 +183,7 @@ class ModelFormatRecovery:
                         prior_wires = payload.get("repair_wire_keys", host_keys)
                         if isinstance(prior_wires, dict):
                             attempted.update(path for path, key in wire_keys.items() if prior_wires.get(path) == key)
-        return tuple(path for path in keys if path in attempted)
+        return tuple(path for path in keys if path in attempted), resumable_plans
 
     def execute(self, request, invoke: Callable[[], dict], scope, *, transient: bool = False,
                 output_repair: bool = False, field_repair: bool = False, claim_repair: bool = False) -> dict:
@@ -213,8 +224,9 @@ class ModelFormatRecovery:
         configuration = digest({"configured_model": journal.configuration_fingerprint})
         target_keys = self._target_keys(request, proof, fields, claim_plan)
         wire_keys = self._target_keys(request, proof, (), claim_plan, bind_validator=False) if claim_plan else {}
-        blocked_targets = self._attempted_targets(request, stage_id, configuration, target_keys,
-            claim_repair=claim_repair, wire_keys=wire_keys) if field_repair or claim_repair else ()
+        blocked_targets, resumable_plans = self._attempted_targets(request, stage_id, configuration, target_keys,
+            claim_repair=claim_repair, wire_keys=wire_keys, request_id=request_id,
+            original_digest=digest(proof)) if field_repair or claim_repair else ((), set())
         original_targets = tuple(target_keys)
         if blocked_targets:
             fields = tuple(path for path in fields if path not in blocked_targets)
@@ -230,6 +242,22 @@ class ModelFormatRecovery:
                     "targets": list(blocked_targets), "deduplicated_targets": list(blocked_targets)}
                 return result
             target_keys = {path: key for path, key in target_keys.items() if path not in blocked_targets}
+        allowed_sources = None
+        if field_repair and request.output_contract.cutoff_continuation:
+            from .reference_aliases import _expand_request_paths, decode_references, iter_citations
+            from .repair_context import repair_context
+            materials = decode_references(_expand_request_paths(repair_context(request.user_prompt, fields,
+                contract_version=request.output_contract.version)), dict(request.reference_bindings))
+            if materials.get("_repair_route") == "compact-counter-analysis-scenario-v2":
+                # A citation in an upstream premise can refer to an unavailable
+                # original. Only rows actually supplied in this patch grant access.
+                from .repair_context import scenario_source_ids
+                allowed_sources = scenario_source_ids(materials["research_context"])
+            else:
+                allowed_sources = {key for _path, key in iter_citations(materials)}
+            if request.output_contract.continue_missing and not allowed_sources:
+                raise ProviderError("No original evidence is available for this question",
+                                    code="MODEL_FIELD_REPAIR_MATERIAL_MISSING")
         provider_id = journal.configuration_fingerprint
         authorization = AuthorizationScope(providers=(provider_id,), configuration_fingerprints=(configuration,))
         target = format_target(stage_id, request.input_digest)
@@ -267,6 +295,8 @@ class ModelFormatRecovery:
             limits=replace(journal.repair_limits, lease_seconds=max(
                 journal.repair_limits.lease_seconds, journal.timeout_seconds + 25)),
             authorization_scope=authorization)
+        if resumable_plans and plan.plan_id not in resumable_plans:
+            raise RecoveryConflict("RECOVERY_PLAN_STALE")
 
         def snapshot(db, _run_id):
             head = db.execute("""SELECT generation FROM model_stage_request_heads
@@ -296,6 +326,8 @@ class ModelFormatRecovery:
         transport_contexts = []
 
         def produce(context):
+            if resumable_plans:
+                raise RecoveryConflict("RECOVERY_REPAIR_HISTORY_CANDIDATE_INVALID")
             check_cancelled(context)
             saved = next(item for item in context.coordinator.status(plan.plan_id)["actions"]
                          if item["action_id"] == context.action_id)
@@ -418,7 +450,7 @@ class ModelFormatRecovery:
         def target_merge(result):
             result = request.decode_candidate(result)
             return (claim_contract.merge_targets(proof, result, claim_plan) if claim_repair else
-                    merge_field_targets(proof, result, request.output_contract, fields))
+                    merge_field_targets(proof, result, request.output_contract, fields, allowed_sources=allowed_sources))
 
         def publish(db, _plan, value):
             if journal.cancel_check() or journal._persisted_cancelled(db):

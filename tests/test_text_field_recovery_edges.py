@@ -8,9 +8,11 @@ import pytest
 
 from openthesis.providers import ProviderError
 from openthesis.research_execution.model import ModelStageCancelled
+from openthesis.research_execution.model_output import field_repair_prompt
+from openthesis.research_execution.received_candidates import capture_value
 from openthesis.resilience.contracts import digest
 
-from test_model_request_journal import _store
+from test_model_request_journal import _journal, _store
 from test_text_format_recovery import OfflineWire
 from test_text_field_recovery import _execute_field_repair, _request
 from test_text_output_recovery import _action_row, _request_row, _bad
@@ -34,7 +36,7 @@ def test_local_field_preparation_error_never_erases_received_body(tmp_path, fail
     assert result["opaque"] == original["opaque"] and result["claims"] == []
     assert result["_field_repair"]["code"] == "MODEL_REPAIR_LOCAL_PROCESSING_FAILED"
     assert "private detail" not in json.dumps(result)
-    assert json.loads(_request_row(store)["candidate_json"]) == original
+    assert _journal(store)._read_candidate(_request_row(store)) == original
     no_wire = OfflineWire([])
     with patch("openthesis.research_execution.model." + failure_point, side_effect=RuntimeError("local")):
         restored = _execute_field_repair(store, no_wire)
@@ -56,10 +58,14 @@ def test_field_publication_failure_reuses_paid_wire_and_preserves_both_candidate
     action = _action_row(store)
     assert action["state"] == "validating"
     observed = json.loads(action["result_json"])["candidate"]
-    assert observed["original_result"] == original and observed["result"] == repair
-    assert json.loads(_request_row(store)["candidate_json"]) == original
+    assert observed["original_result"] == original and observed["result"] == capture_value(repair)
+    assert _journal(store)._read_candidate(_request_row(store)) == original
     with store.connect() as db:
         db.execute("DROP TRIGGER fail_field_publish")
+    changed_limits = _journal(store)
+    changed_limits.repair_limits = replace(changed_limits.repair_limits, calls=2)
+    assert _execute_field_repair(store, provider, journal=changed_limits)["_field_repair"]["state"] == "pending"
+    assert len(provider.wires) == 2
     assert _execute_field_repair(store, provider) == {**original, **repair["section_patches"]}
     assert len(provider.wires) == 2
     assert json.loads(_action_row(store)["usage_json"])["calls"] == 1
@@ -98,10 +104,13 @@ def test_late_field_wire_is_saved_but_cannot_replace_cancelled_or_changed_origin
             "MODEL_REQUEST_CANDIDATE_CORRUPT",
         }
     assert len(provider.wires) == 2
-    assert json.loads(_request_row(store)["candidate_json"]) == (changed if mutation == "candidate" else original)
+    if mutation == "candidate":
+        assert json.loads(_request_row(store)["candidate_json"]) == changed
+    else:
+        assert _journal(store)._read_candidate(_request_row(store)) == original
     saved = json.loads(_action_row(store)["result_json"])
     assert saved["candidate"]["original_result"] == original
-    assert saved["candidate"]["result"] == repair
+    assert saved["candidate"]["result"] == capture_value(repair)
     assert _action_row(store)["state"] != "committed"
 
 
@@ -143,16 +152,18 @@ def test_concurrent_field_repair_owns_only_one_extra_wire(tmp_path):
 def test_field_prompt_keeps_complete_materials_or_stops_before_wire(tmp_path):
     store = _store(tmp_path)
     request = _request()
-    request = replace(request, max_input_bytes=request.input_bytes + 1)
     original = _original()
     provider = OfflineWire([original])
+    repair_prompt = field_repair_prompt(request.user_prompt, request.output_contract, ("financial_quality",))
+    repair_bytes = provider.measure_text_request_body(request.system_prompt, repair_prompt)
+    request = replace(request, max_input_bytes=repair_bytes - 1)
     result = _execute_field_repair(store, provider, request=request)
     assert result["_field_repair"] == {
         "state": "pending", "code": "MODEL_FIELD_REPAIR_CONTEXT_REQUIRED",
         "targets": ["financial_quality"],
     }
     assert len(provider.wires) == 1
-    assert json.loads(_request_row(store)["candidate_json"]) == original
+    assert _journal(store)._read_candidate(_request_row(store)) == original
 
 
 def test_unknown_json_boundary_does_not_request_full_protocol_regeneration(tmp_path):
@@ -163,7 +174,7 @@ def test_unknown_json_boundary_does_not_request_full_protocol_regeneration(tmp_p
     assert result['_output_repair'] == {'state': 'pending', 'code': 'MODEL_OUTPUT_NO_SAFE_CONTINUATION'}
     assert result['_response_error'] == 'invalid_json'
     assert len(provider.wires) == 1
-    assert json.loads(_request_row(store)["candidate_json"]) == _bad('invalid_json')
+    assert _journal(store)._read_candidate(_request_row(store)) == _bad('invalid_json')
     with store.connect() as db:
         usage = [json.loads(row[0])["calls"] for row in db.execute("SELECT usage_json FROM recovery_actions")]
     assert sum(usage) == 0

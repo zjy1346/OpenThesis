@@ -72,6 +72,14 @@ def plan_workload(rows):
         "max_input_estimate": sum(row["input_estimate"] for row in rows) + sum(row.get("repair_input_estimate", row["input_estimate"]) for row in repairs),
         "max_output_tokens": sum(row["output_limit"] for row in rows) + sum(min(4096, row["output_limit"]) for row in repairs)}
 SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS model_base_progress (
+        run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+        stage_id TEXT NOT NULL, generation INTEGER NOT NULL, accepted_nodes INTEGER NOT NULL,
+        PRIMARY KEY(run_id,stage_id,generation))""",
+    """CREATE TABLE IF NOT EXISTS model_base_recovery_slots (
+        run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+        route TEXT NOT NULL, request_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        PRIMARY KEY(request_id,attempt_id))""",
     """CREATE TABLE IF NOT EXISTS model_work_items (
         run_id TEXT NOT NULL, work_digest TEXT NOT NULL, request_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
         work_json TEXT NOT NULL, PRIMARY KEY(run_id,work_digest),
@@ -317,6 +325,27 @@ def reserve(db, run_id, context, *, purpose, input_estimate, output_limit, trigg
     repairs = [item for item in prior if item["purpose"] in REPAIR_PURPOSES]
     is_repair = purpose in REPAIR_PURPOSES
     stage = context["stage_id"]
+    if context.get("source_question_route"):
+        base = stage in {"business-analyst", "financial-analyst"}
+        accepted = db.execute("""SELECT 1 FROM model_base_progress p JOIN model_stage_request_heads h
+            USING(run_id,stage_id,generation) WHERE p.run_id=? AND p.accepted_nodes>0 LIMIT 1""", (run_id,)).fetchone()
+        if not accepted and base and purpose == "generation" and db.execute("""SELECT 1
+                FROM model_call_reservations r JOIN model_request_journal j ON j.request_id=r.request_id
+                WHERE r.run_id=? AND r.stage_id=? AND r.purpose='generation' AND r.state!='not_sent'
+                AND j.configuration_fingerprint=? LIMIT 1""",
+                (run_id, stage, context["source_question_route"])).fetchone():
+            raise ProviderError("Existing base request requires reconciliation or a changed route",
+                                code="MODEL_BASE_NO_PROGRESS", not_sent=True)
+        if not accepted and not (base and purpose == "generation"):
+            route = context["source_question_route"]
+            prior_recovery = db.execute("""SELECT 1 FROM model_base_recovery_slots s JOIN model_call_reservations r
+                USING(request_id,attempt_id) WHERE s.run_id=? AND s.route=? AND r.state!='not_sent' LIMIT 1""",
+                (run_id, route)).fetchone()
+            if not base or purpose != "field_repair" or prior_recovery:
+                raise ProviderError("No accepted base finding; automatic follow-up paused",
+                                    code="MODEL_BASE_NO_PROGRESS", not_sent=True)
+            db.execute("INSERT INTO model_base_recovery_slots VALUES(?,?,?,?)",
+                       (run_id, route, context["request_id"], context["attempt_id"]))
     if plan.get("automatic_call_ceiling") is not None:
         approved = db.execute("""SELECT 1 FROM model_budget_gaps WHERE run_id=? AND request_id=?
             AND state IN ('approved','consumed')""", (run_id, context["request_id"])).fetchone()

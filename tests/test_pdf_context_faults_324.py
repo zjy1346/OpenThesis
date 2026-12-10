@@ -5,6 +5,7 @@ from unittest.mock import patch
 from pypdf import PdfWriter
 
 from openthesis.financial_sources.pdf_document_units import read_document_context, runtime_receipt_path
+from openthesis.pdf_worker import PdfWorkerFailure
 from openthesis.research_recovery import ResearchRecoveryPlanner
 
 
@@ -30,21 +31,22 @@ def test_blank_native_document_needs_ocr_without_any_upload(tmp_path):
 
 
 def test_window_failure_retains_previous_successful_text_without_invented_units(tmp_path):
-    values = [(32, None), (tuple('first window text' for _ in range(16)), None),
-              (None, 'PDF_TEXT_EXTRACTION_FAILED'), (None, 'PDF_TEXT_EXTRACTION_FAILED')]
-    with patch('openthesis.financial_sources.pdf_document_units._run_pdfium_isolated', side_effect=values):
+    failure = PdfWorkerFailure('PDF_TEXT_EXTRACTION_FAILED', {})
+    invoke = 'openthesis.financial_checkpoint.PdfWorkerSession.invoke_window'
+    values = [32, ('first window text',) * 16, failure, failure]
+    with patch(invoke, side_effect=values) as reader:
         first = read_document_context('not-opened.pdf', checkpoint_dir=tmp_path, source_hash='source')
+    assert [call.kwargs['backend'] for call in reader.call_args_list[-2:]] == ['pdfium', 'pypdf']
     assert first.completed_pages == 16 and first.diagnostic_code == 'PDF_TEXT_EXTRACTION_FAILED'
     assert not first.page_texts  # No partial-document unit/period conclusions.
     progress = []
-    with patch('openthesis.financial_sources.pdf_document_units._run_pdfium_isolated', side_effect=[
-        (32, None), (tuple('second window text' for _ in range(16)), None),
-    ]) as worker:
+    with patch(invoke, side_effect=[32, ('second window text',) * 16]) as worker:
         second = read_document_context('not-opened.pdf', checkpoint_dir=tmp_path, source_hash='source',
                                        progress=lambda *row: progress.append(row))
     assert not second.diagnostic_code and second.completed_pages == 32
-    assert worker.call_count == 2 and worker.call_args.args[2] == 16
-    assert len(progress) == 2 and progress[-1][0] == 2
+    assert worker.call_count == 2 and worker.call_args.args[0].pages == tuple(range(17, 33))
+    assert second.page_texts == ('first window text',) * 16 + ('second window text',) * 16
+    assert [row[:2] for row in progress] == [(16, 32), (32, 32)]
     assert runtime_receipt_path(tmp_path, 'source').exists()
 
 

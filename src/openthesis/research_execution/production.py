@@ -91,6 +91,21 @@ def _save_stage_flow(workflow, run, result, sources, generation):
               AND purpose IN ('generation','material_coverage','section_delivery')""",
             (run.run_id, result.stage_id, generation)).fetchall()
     flow = stage_flow(result, sources, generation=generation, request_rows=rows)
+    from .research_options import STANDARD_DELIVERY_GRAPH
+    if run.research_configuration.get("official_graph") == STANDARD_DELIVERY_GRAPH:
+        with workflow.storage.connect() as db:
+            attempts = db.execute("""SELECT request_id,attempt_id,purpose,diagnostics_json
+                FROM model_wire_diagnostics WHERE run_id=? AND stage_id=? ORDER BY created_at,attempt_id""",
+                (run.run_id, result.stage_id)).fetchall()
+        traces = []
+        for row in attempts:
+            data = json.loads(row["diagnostics_json"])
+            if data.get("generation") == generation:
+                traces.append({"request_id": row["request_id"], "attempt_id": row["attempt_id"], "purpose": row["purpose"],
+                    "planned_output_tokens": (data.get("planned_request") or {}).get("output_limit"),
+                    **{key: data.get(key) for key in ("input_bytes", "output_budget_wire_field", "applied_output_budget_tokens",
+                        "transport_observation", "visible_response_bytes", "parsed_json_object", "finish_reason", "wire_state")}})
+        flow["wire_attempts"] = traces
     from .stage_status import read_stage_statuses
     status_payload = completed_checkpoint(result)
     status_payload["generation"] = generation
@@ -833,12 +848,50 @@ def execute_official_model_graph(
             if spec.stage_id == "final-synthesis":
                 from .analysis_references import resolve_references
                 result = resolve_references(result, packet.prior_artifacts, assemble_existing=True)
+                if options.get("continue_missing_questions"):
+                    from .model_output import cutoff_response, response_refused
+                    from ..report_readiness import section_has_substance
+                    # The verified financial history and valuation have their own
+                    # host owners. Reuse the named upstream findings before asking
+                    # for any investment judgment only synthesis can deliver.
+                    sections = ("executive_summary", "thesis", "invalidation_conditions", "leading_indicators")
+                    if options.get("question_packets"):
+                        from ..research_coverage import OBLIGATIONS
+                        from .base_questions import synthesis_targets
+                        sections = tuple(dict.fromkeys((*sections, *(item.paths[0] for item in OBLIGATIONS
+                            if item.paths and item.source_kind not in {"financial_history", "valuation", "sensitivity"}))))
+                        sections = synthesis_targets(read_source_context(packet.context_json), sections)
+                    open_paths = {str(issue.get("path", "")).removeprefix("$.").split(".", 1)[0].split("[", 1)[0]
+                                  for issue in result.get("_output_normalization_issues", ())
+                                  if isinstance(issue, dict) and issue.get("code") == "MODEL_OUTPUT_CONTAINER_INCOMPLETE"}
+                    missing = tuple(section for section in sections if section in open_paths
+                                    or not section_has_substance(section, result.get(section)))
+                    if (missing and frozen_inputs["available"] and not response_refused(result)
+                            and (cutoff_response(result) or not result.get("_response_error"))):
+                        result = workflow._recover_synthesis_output_sections(packet.context_json,
+                            packet.prior_artifacts, result, run=run, targets=missing)
                 upstream_claims = [split_candidate(key, value) for key, value in dependencies.items()
                                    if key != "_dependency_gaps"]
                 from .compact_official import source_bound_candidate
                 known = set(frozen_inputs["available"])
                 upstream_claims = [source_bound_candidate(item, known) or {} for item in upstream_claims]
                 result["claims"] = bindings.collect_stage_claims(result, *upstream_claims)
+                if options.get("question_packets") and frozen_inputs["available"]:
+                    from .synthesis_gaps import recover_verified_gaps
+
+                    def deliver_gaps(gaps):
+                        prior = {**packet.prior_artifacts, "verification_gaps": gaps, "sectional_delivery": {
+                            "schema": "research-section-delivery-v3", "sections": list(gaps)}}
+                        return workflow._run_agent("research-synthesizer-verified-gaps", spec.prompt_path,
+                            packet.context_json, prior, role_id="research-synthesizer",
+                            output_schema="research-report-section-v1")
+
+                    result = recover_verified_gaps(result, sections,
+                        lambda item: validate(spec, item, frozen_inputs), deliver_gaps, bindings.collect_stage_claims,
+                        evidence_records=frozen_inputs["evidence_records"], language=frozen_inputs["report_language"],
+                        can_repair_facts=any(row.get("kind") == "financial_fact" and row.get("source_page")
+                            and row.get("concept") in ("revenue", "net_income", "operating_cash_flow")
+                            and row.get("value") is not None for row in context.evidence))
             return result
         if spec.stage_id != "final-synthesis":
             packet = request_materials(spec, frozen_inputs, dependencies)
@@ -878,11 +931,17 @@ def execute_official_model_graph(
     compilation_errors = {}
     default_material_digest = next(iter(stage_material_digests.values()))
     local_only = bool(getattr(workflow, "local_revalidation", False))
+    def plan_requests(*args, **kwargs):
+        if (options or {}).get("question_packets"):
+            with workflow._bind_request_journal(request_journal):
+                return plan_role_requests(*args, **kwargs)
+        return plan_role_requests(*args, **kwargs)
+
     request_generations = request_journal.prepare(
         registry, default_material_digest, invalidated, stage_configurations=fingerprints,
         local_only=local_only, stage_material_digests=stage_material_digests,
         retained_stage_ids=local_prerequisites,
-        planned_requests=[] if local_only else plan_role_requests(workflow, registry, inputs, previous,
+        planned_requests=[] if local_only else plan_requests(workflow, registry, inputs, previous,
             stage_inputs=stage_inputs, request_materials=request_materials, compilation_errors=compilation_errors,
             local_stage_ids=COMPACT_LOCAL_STAGES if compact else (), combined_verification=compact,
             plan_verification=request_journal.independent_review,
@@ -923,6 +982,15 @@ def execute_official_model_graph(
             )
             trusted = bindings.trusted_stage_result(candidate_copy, verification,
                 frozen_inputs["evidence_records"], frozen_inputs["report_language"])
+            if (options or {}).get("question_packets"):
+                from .compact_official import recover_bound_section_claims
+                projected = recover_bound_section_claims(spec.stage_id, candidate_copy, trusted)
+                if projected is not None:
+                    repaired = bindings.trusted_stage_result(projected, verification,
+                        frozen_inputs["evidence_records"], frozen_inputs["report_language"])
+                    if any(repaired.get(key) and not trusted.get(key) for key in projected if not key.startswith("_")
+                           and key not in {"claims", "trusted_channels"}):
+                        trusted = repaired
             state = trusted.get("_verification_state") or (
                 "completed_verified" if verification.get("passed") else "failed_verification"
             )
@@ -1049,6 +1117,12 @@ def execute_official_model_graph(
         nonlocal publication
         workflow._check_cancelled()
         spec = registry.get(result.stage_id)
+        if (options or {}).get("question_packets") and spec.stage_id in {
+                "business-analyst", "financial-analyst", "growth-opportunities",
+                "source-industry-analysis", "accounting-risk-analyst"}:
+            from ..research_content_flow import accepted_source_nodes
+            request_journal.record_base_progress(spec.stage_id, request_generations[spec.stage_id],
+                                                 len(accepted_source_nodes(result.validation)))
         previous_generation = next((item.get("content", {}).get("generation", 0) for item in reversed(saved_artifacts)
             if item.get("artifact_type") == "stage-checkpoint" and item.get("title") == result.stage_id), None)
         if previous.get(result.stage_id) == result and previous_generation == request_generations[result.stage_id]:
@@ -1147,6 +1221,18 @@ def execute_official_model_graph(
                 publication, local_report, cancel_check=workflow.cancel_check)
 
     validate_candidate = validate
+
+    if (options or {}).get("question_packets"):
+        def observe_base_candidate(stage, generation, candidate):
+            from ..research_content_flow import accepted_source_nodes
+            if stage not in {"business-analyst", "financial-analyst"} or candidate.get("_response_error"):
+                return
+            validation = validate_with_assertions(lambda: validate_candidate(registry.get(stage), candidate, stage_inputs[stage]),
+                                                  stage_id=stage, journal=request_journal)
+            count = len(accepted_source_nodes(validation))
+            if count:
+                request_journal.record_base_progress(stage, generation, count)
+        request_journal.observe_base_candidate = observe_base_candidate
 
     def validate(spec, candidate, frozen_inputs):
         # DurableStageVerifier remains zero-provider. Reuse only source-bound

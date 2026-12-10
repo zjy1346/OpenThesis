@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from decimal import Decimal
+import re
 
 from ..i18n import EN, ZH_HANT, normalize_language
 from ..research_calculations import FORMULAS, prove_calculation
@@ -22,6 +23,34 @@ def _amount(row):
     return f'{row.get("currency") or row.get("unit")} {Decimal(str(row["value"])):,.8f}'.rstrip("0").rstrip(".")
 
 
+def verified_financial_method(verification, sources, language):
+    """Describe one check actually performed on a displayed claim and its original page."""
+    locale = normalize_language(language)
+    for check in verification.get("claim_verifications", ()):
+        if check.get("state") != "numeric_verified" or not check.get("display_eligible"):
+            continue
+        refs = check.get("evidence_ids")
+        if not isinstance(refs, list) or len(refs) != 1:
+            continue
+        row = sources.get(refs[0], {})
+        concept = row.get("concept")
+        claim = check.get("normalized_claim") or {}
+        if (concept not in ("revenue", "net_income", "operating_cash_flow") or row.get("kind") != "financial_fact"
+                or not row.get("source_page") or not row.get("source_url") or not row.get("end_date")
+                or not row.get("unit") or row.get("value") is None or claim.get("concept") != concept
+                or claim.get("kind") not in ("fact", "observed_fact")):
+            continue
+        english, simplified, traditional = _LABELS[concept]
+        if locale == EN:
+            text = f"This analysis verified the {english.lower()} observation against the amount, unit and period on the cited financial statement page."
+        elif locale == ZH_HANT:
+            text = f"核對綜合稿引用的{traditional}，逐項比對所引財務報表原頁的金額、計量單位及報告期。"
+        else:
+            text = f"核对综合稿引用的{simplified}，逐项比对所引财务报表原页的金额、计量单位及报告期。"
+        return {"summary": text, "evidence_ids": list(refs)}
+    return None
+
+
 def local_corrections(candidate, sources, language):
     """Only a typed claim with unambiguous source identity can be corrected."""
     locale = normalize_language(language)
@@ -35,6 +64,18 @@ def local_corrections(candidate, sources, language):
         if (not isinstance(references, list) or not references
                 or any(not isinstance(ref, str) or ref not in sources for ref in references)):
             return deepcopy(claim)
+        text = claim.get("text")
+        if claim.get("kind") == "source_quote" and isinstance(text, str):
+            # A label in the response is not part of the issuer's quotation.
+            # Preserve the entire remaining sentence for the ordinary verifier.
+            quoted = re.sub(r"^(?:来源原句|來源原句|原文引述|Source quote)\s*[:：]\s*", "", text, flags=re.I)
+            if quoted != text and quoted.strip():
+                from ..research_assertions import _quote_span
+                if any(sources[ref].get("kind") in {"filing_text", "disclosure_text"}
+                       and _quote_span(quoted, sources[ref]) is not None for ref in references):
+                    corrections.append({"path": path, "fields": ["text"], "evidence_ids": references,
+                                        "replacement": quoted})
+                    return {**deepcopy(claim), "text": quoted}
         bound = [{**sources[ref], "evidence_id": ref} for ref in dict.fromkeys(references)
                  if sources[ref].get("kind") == "financial_fact"]
         fields = {"concept", "company_cik", "scope", "fiscal_year", "fiscal_period", "end_date", "start_date",
@@ -74,6 +115,10 @@ def local_corrections(candidate, sources, language):
                            f'({_amount(current)}, {_amount(prior)} [{fiscal_label}], {prior["end_date"]})')
         if not patch:
             return deepcopy(claim)
+        # Domain facts carry a tuple of dimension records in memory. Use the
+        # same JSON array the persisted copy supplies to the section verifier.
+        if isinstance(patch.get("dimensions"), tuple):
+            patch["dimensions"] = list(patch["dimensions"])
         changed = {key for key, value in patch.items() if claim.get(key) != value}
         # A pure identity fill can retain correct original prose. An altered
         # value or unit requires fresh host-owned prose or ordinary quarantine.

@@ -12,6 +12,16 @@ from openthesis.report_document import (
 )
 
 
+def test_standard_partial_report_opens_with_company_and_status_before_judgments():
+    artifacts = _artifacts()
+    report = next(a for a in artifacts if a["artifact_type"] == "research-report")
+    report["content"]["research_intensity"] = "standard"
+    document = assemble_report_document("example", artifacts, language="en", company_name="Example Co.", run_status="partial")
+    visible = [section.section_id for section in document.sections if section.is_visible]
+    assert visible[:2] == ["report-identity", "research-status"]
+    assert render_markdown(document).startswith("# Example Co.")
+
+
 def _artifacts() -> list[dict[str, object]]:
     evidence = [
         {
@@ -355,7 +365,10 @@ class ReportDocumentTests(unittest.TestCase):
         html = render_html(document)
         self.assertIn("page:1/table:1/row:1", markdown)
         self.assertIn("page:45/table:1/row:45", markdown)
-        self.assertIn("[2025 Annual Report (", markdown)
+        self.assertIn("[2025 Annual Report]", markdown)
+        self.assertIn("#page=1)", markdown)
+        self.assertIn('href="https://', html)
+        self.assertIn('#page=45"', html)
         self.assertIn("page:1/table:1/row:1", html)
         self.assertIn("page:45/table:1/row:45", html)
         self.assertNotIn("PRIVATE-UNKNOWN-FIELD", markdown + html)

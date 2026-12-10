@@ -1,9 +1,11 @@
 """Source-bound CAS presentation basis; never a listing-currency default.
 
 The collector captures an original report identity, domestic legal identity
-and its CAS preparation clause. The pure validator replays that evidence and
-the pinned law version. This supplies currency only; scale stays in the cell's
-literal header. Explicit presentation currencies always take precedence.
+and its CAS preparation basis. A direct preparation clause or an issuer-bound,
+standard unqualified audit opinion can establish that basis. The pure validator
+replays that evidence and the pinned law version. This supplies currency only;
+scale stays in the cell's literal header. Explicit presentation currencies
+always take precedence.
 """
 from __future__ import annotations
 
@@ -107,6 +109,28 @@ def _issuer_cas_basis(text):
         r".{0,180}?财政部.{0,120}?企业会计准则", compact))
 
 
+def _issuer_audited_cas_basis(text, legal_name):
+    """Accept an issuer-bound CAS basis stated in a clean audit opinion.
+
+    An audit report is independent evidence when the filing omits the CAS
+    preparation clause. It must explicitly identify this issuer, state a
+    standard unqualified opinion, and say that its financial statements were
+    prepared under CAS. Adverse or qualified opinion language blocks the path.
+    """
+    if _foreign_issuer(text):
+        return False
+    compact = canonical_search_text(text)
+    legal = canonical_search_text(legal_name)
+    if not legal or legal not in compact:
+        return False
+    if re.search(r"(?<!无)保留意见|否定意见|无法表示意见|非无保留意见|审计范围受到限制", compact):
+        return False
+    clean_opinion = re.search(r"审计意见类型标准的无保留意见", compact)
+    cas_opinion = re.search(
+        r"我们认为.{0,100}财务报表.{0,180}按照企业会计准则的规定编制", compact)
+    return bool(clean_opinion and cas_opinion)
+
+
 def _v2_sources_valid(refs, payload):
     if [ref.title for ref in refs] != ["report-identity", "issuer-legal-identity", "domestic-cas-basis"]:
         return False
@@ -115,7 +139,8 @@ def _v2_sources_valid(refs, payload):
     return bool(legal and legal == payload["issuer_legal_name"]
                 and _issuer_credit_code(refs[1].excerpt, legal) == payload["issuer_credit_code"]
                 and re.fullmatch(r"[0-9A-HJ-NPQRTUWXY]{18}", payload["issuer_credit_code"])
-                and _issuer_cas_basis(refs[2].excerpt))
+                and (_issuer_cas_basis(refs[2].excerpt)
+                     or _issuer_audited_cas_basis(refs[2].excerpt, legal)))
 
 
 def bind_statutory_presentation(resolution, page_texts, company, filing):
@@ -143,7 +168,9 @@ def bind_statutory_presentation(resolution, page_texts, company, filing):
     legal = next(((page, text, _issuer_credit_code(text, identity[2]))
                   for page, text in enumerate(page_texts, 1)
                   if _issuer_credit_code(text, identity[2])), None)
-    basis = next(((page, text) for page, text in enumerate(page_texts, 1) if _issuer_cas_basis(text)), None)
+    basis = next(((page, text) for page, text in enumerate(page_texts, 1)
+                  if (_issuer_cas_basis(text)
+                      or _issuer_audited_cas_basis(text, identity[2]))), None)
     if not legal or not basis:
         return resolution
     refs = []

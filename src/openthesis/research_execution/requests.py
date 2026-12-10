@@ -119,7 +119,8 @@ class ModelRequestJournal:
             db.execute("BEGIN IMMEDIATE")
             from .call_budget import prepare_plan
             prepare_plan(db, self.run_id, [spec.stage_id for spec in registry.stages], planned_input_tokens,
-                         request_plan=planned_requests, envelope=self.run_envelope, compact=self.compact_official)
+                         request_plan=planned_requests, envelope=self.run_envelope,
+                         compact=self.compact_official and not (getattr(self, "research_options", None) or {}).get("question_packets"))
             from .call_budget import plan_status
             frozen_plan = plan_status(db, self.run_id)
             self.adaptive_resume = bool(self.budget_only and not self.compact_official
@@ -344,7 +345,22 @@ class ModelRequestJournal:
                         (self.run_id, context["request_id"])).fetchone():
                     raise ProviderError("Only approved missing work may continue", code="MODEL_BUDGET_RESUME_SCOPE_CHANGED")
                 from .call_budget import reserve
-                reserve(db, self.run_id, {**context, **({"work_item": work} if purpose != "transport_retry" else {})}, purpose=purpose, input_estimate=measured["tokens"],
+                budget_context = {**context, **({"work_item": work} if purpose != "transport_retry" else {})}
+                if (getattr(self, "research_options", None) or {}).get("question_packets"):
+                    budget_context["source_question_route"] = self.configuration_fingerprint
+                    if purpose == "section_delivery":
+                        original = db.execute("""SELECT diagnostics_json FROM model_wire_diagnostics
+                            WHERE run_id=? AND stage_id=? AND purpose IN ('generation','material_coverage')
+                            AND json_extract(diagnostics_json,'$.generation')=?
+                            ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                            (self.run_id, context["stage_id"], context["generation"])).fetchone()
+                        previous = json.loads(original[0]) if original else {}
+                        if previous.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"}:
+                            baseline = previous.get("capacity", {}).get("request_body_bytes") or previous.get("input_bytes")
+                            if baseline and measured["checked_bytes"] >= baseline:
+                                raise ProviderError("Section recovery exceeds the size of the truncated request",
+                                    code="MODEL_FIELD_REPAIR_NOT_SMALLER", not_sent=True)
+                reserve(db, self.run_id, budget_context, purpose=purpose, input_estimate=measured["tokens"],
                         output_limit=capability.reserved_output_tokens,
                         route_identity=getattr(config, "public_id", None),
                         elapsed_seconds=(None if self._automatic_deadline is None else max(0,
@@ -359,6 +375,13 @@ class ModelRequestJournal:
             with self.store.connect() as db:
                 record_gap(db, self.run_id, context, purpose, measured["tokens"], capability.reserved_output_tokens, error.code)
             raise
+
+    def record_base_progress(self, stage, generation, nodes):
+        with self.store.connect() as db:
+            self._check_generation(db, stage, generation)
+            db.execute("""INSERT INTO model_base_progress VALUES(?,?,?,?)
+                ON CONFLICT(run_id,stage_id,generation) DO UPDATE SET accepted_nodes=excluded.accepted_nodes""",
+                (self.run_id, stage, generation, nodes))
 
     def finish_wire_diagnostics(self, response=None, error=None):
         context = self.transport_context()
@@ -408,6 +431,12 @@ class ModelRequestJournal:
                     for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens",
                                 "reasoning_tokens", "answer_tokens")}})
             actual_input = diagnostic["usage"]["input_tokens"]
+            if isinstance(response, ModelResponse):
+                diagnostic["visible_response_bytes"] = response.receipt.get("received_bytes")
+                diagnostic["parsed_json_object"] = response.get("structured_output_valid") is True
+                diagnostic["visible_response_state"] = ("refusal" if metadata.get("finish_reason") in {"refusal", "content_filter"}
+                    else "empty" if diagnostic["visible_response_bytes"] == 0 else
+                    "parsed" if diagnostic["parsed_json_object"] else "unparsed")
             budget = metadata.get("output_budget_tokens")
             diagnostic["applied_output_budget_tokens"] = budget if type(budget) is int and budget > 0 else None
             if isinstance(gateway_receipt, dict) and gateway_receipt.get("schema") == "gateway-wire-boundaries-342-v1":

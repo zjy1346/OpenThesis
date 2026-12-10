@@ -143,6 +143,8 @@ enum InitializationPhase {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum SafeFailureCode {
+    SidecarMissing,
+    RuntimeUnavailable,
     SpawnFailed,
     ProcessExited,
     StartupTimeout,
@@ -259,6 +261,20 @@ impl StartupFailure {
     }
 }
 
+impl SafeFailureCode {
+    fn startup_action(self) -> &'static str {
+        match self {
+            Self::SidecarMissing => "CORE_SIDECAR_MISSING",
+            Self::RuntimeUnavailable => "CORE_RUNTIME_UNAVAILABLE",
+            Self::SpawnFailed => "CORE_SPAWN_FAILED",
+            Self::ProcessExited => "CORE_STARTUP_EXITED",
+            Self::StartupTimeout => "CORE_STARTUP_TIMEOUT",
+            Self::ProtocolFailure => "CORE_STARTUP_PROTOCOL",
+            _ => "CORE_STARTUP_FAILED",
+        }
+    }
+}
+
 fn startup_retry_allowed(failure: &StartupFailure, attempt: usize) -> bool {
     attempt == 0
         && failure.retryable
@@ -280,7 +296,7 @@ impl BackendProcess {
                 SafeFailureCode::StartupTimeout,
             ));
         }
-        let mut command = backend_command(app).map_err(StartupFailure::fatal)?;
+        let mut command = backend_command(app)?;
         configure_model_gateway_environment(app, &mut command).map_err(StartupFailure::fatal)?;
         configure_backend_command(&mut command);
         let mut child = command
@@ -289,9 +305,9 @@ impl BackendProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| {
+            .map_err(|error| {
                 StartupFailure::transient(
-                    "research core could not be started (spawn)",
+                    format!("research core could not be started (OS error {:?})", error.raw_os_error()),
                     SafeFailureCode::SpawnFailed,
                 )
             })?;
@@ -351,7 +367,8 @@ impl BackendProcess {
                 initialization_deadline.saturating_duration_since(Instant::now()),
             )
             .map_err(startup_failure_from_backend)?;
-        validate_hello_result(&hello).map_err(StartupFailure::fatal)?;
+        validate_hello_result(&hello)
+            .map_err(|error| StartupFailure::fatal_with_code(error, SafeFailureCode::ProtocolFailure))?;
         Ok(process)
     }
 
@@ -601,6 +618,7 @@ fn backend_request_blocking(
                 }
                 Err(failure) if startup_retry_allowed(&failure, attempt) => {
                     last_failure = Some(failure);
+                    thread::sleep(Duration::from_millis(400));
                 }
                 Err(failure) => {
                     last_failure = Some(failure);
@@ -612,7 +630,8 @@ fn backend_request_blocking(
             let startup_failure = last_failure
                 .unwrap_or_else(|| StartupFailure::fatal("research core could not be started"));
             state.fail_initialization(startup_failure.safe_failure_code);
-            return Err(startup_failure.message);
+            eprintln!("{}: {}", startup_failure.safe_failure_code.startup_action(), startup_failure.message);
+            return Err(startup_failure.safe_failure_code.startup_action().into());
         }
     }
     let result = process
@@ -660,15 +679,16 @@ fn backend_request_error(
     }
 }
 
-fn backend_command(app: &AppHandle) -> Result<Command, String> {
+fn backend_command(app: &AppHandle) -> Result<Command, StartupFailure> {
     if let Ok(explicit_path) = std::env::var("OPENTHESIS_SIDECAR_PATH") {
-        let sidecar_path = validate_explicit_sidecar_path(Some(&explicit_path))?;
-        prepare_sidecar_runtime(&sidecar_path)?;
-        return Ok(Command::new(sidecar_path));
+        let sidecar_path = validate_explicit_sidecar_path(Some(&explicit_path))
+            .map_err(|error| StartupFailure::fatal_with_code(error, SafeFailureCode::SidecarMissing))?;
+        return packaged_sidecar_command(&sidecar_path);
     }
 
     if cfg!(debug_assertions) {
-        let python = validate_debug_python(std::env::var("OPENTHESIS_PYTHON").ok().as_deref())?;
+        let python = validate_debug_python(std::env::var("OPENTHESIS_PYTHON").ok().as_deref())
+            .map_err(StartupFailure::fatal)?;
         let source_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -686,21 +706,27 @@ fn backend_command(app: &AppHandle) -> Result<Command, String> {
     } else {
         "openthesis-sidecar"
     };
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|_| "desktop resource directory is unavailable".to_string())?;
+    let resource_dir = app.path().resource_dir().ok();
     let executable_dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    let candidates = sidecar_candidates(Some(resource_dir), executable_dir, executable_name);
+    let candidates = sidecar_candidates(resource_dir, executable_dir, executable_name);
     let sidecar_path = candidates
         .iter()
         .find(|path| path.is_file())
-        .or_else(|| candidates.first())
-        .ok_or_else(|| "desktop resource directory is unavailable".to_string())?;
-    prepare_sidecar_runtime(sidecar_path)?;
-    Ok(Command::new(sidecar_path))
+        .ok_or_else(|| StartupFailure::fatal_with_code(
+            "bundled sidecar executable was not found", SafeFailureCode::SidecarMissing))?;
+    packaged_sidecar_command(sidecar_path)
+}
+
+fn packaged_sidecar_command(path: &Path) -> Result<Command, StartupFailure> {
+    let directory = path.parent().ok_or_else(|| StartupFailure::fatal_with_code(
+        "sidecar directory is unavailable", SafeFailureCode::SidecarMissing))?;
+    prepare_sidecar_runtime(path)
+        .map_err(|error| StartupFailure::fatal_with_code(error, SafeFailureCode::RuntimeUnavailable))?;
+    let mut command = Command::new(path);
+    command.current_dir(directory);
+    Ok(command)
 }
 
 fn prepare_sidecar_runtime(sidecar_path: &Path) -> Result<(), String> {
@@ -729,13 +755,11 @@ fn prepare_sidecar_runtime(sidecar_path: &Path) -> Result<(), String> {
                 }
                 let runtime = staged_runtime.with_extension("dll");
                 if !runtime.exists() {
-                    std::fs::rename(&staged_runtime, &runtime).map_err(|error| {
-                        format!(
-                            "sidecar runtime could not be restored from {} to {}: {error}",
-                            staged_runtime.display(),
-                            runtime.display()
-                        )
-                    })?;
+                    if let Err(error) = std::fs::rename(&staged_runtime, &runtime) {
+                        if !runtime.is_file() {
+                            return Err(format!("sidecar runtime could not be restored: {error}"));
+                        }
+                    }
                 }
             }
         }
@@ -785,7 +809,7 @@ fn sidecar_candidates(
     executable_name: &str,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    for base in [resource_dir, executable_dir].into_iter().flatten() {
+    for base in [executable_dir, resource_dir].into_iter().flatten() {
         let candidate = base
             .join("bin")
             .join("openthesis-sidecar")
@@ -989,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn packaged_resource_precedes_portable_directory() {
+    fn portable_directory_precedes_packaged_resource() {
         let candidates = sidecar_candidates(
             Some(PathBuf::from("resources")),
             Some(PathBuf::from("portable")),
@@ -998,8 +1022,8 @@ mod tests {
         assert_eq!(
             candidates,
             vec![
-                PathBuf::from("resources/bin/openthesis-sidecar/openthesis-sidecar.exe"),
                 PathBuf::from("portable/bin/openthesis-sidecar/openthesis-sidecar.exe"),
+                PathBuf::from("resources/bin/openthesis-sidecar/openthesis-sidecar.exe"),
             ]
         );
     }

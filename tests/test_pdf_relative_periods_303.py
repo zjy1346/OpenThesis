@@ -207,6 +207,15 @@ def test_quarterly_relative_prior_does_not_blindly_infer_prior_fiscal_year():
     assert all(fact.usage_status != "comparator" for fact in revenue)
 
 
+def test_chinese_quarterly_statement_keeps_the_printed_statutory_comparison():
+    facts, _ = _parse_period([Page([
+        ("合并利润表",), ("单位：人民币千元",), ("项目", "本期发生额", "上期发生额"),
+        ("营业收入", "100", "80"),
+    ])], period="Q1", period_end="2025-03-31")
+    assert {(fact.fiscal_year, fact.fiscal_period, fact.source_column) for fact in facts
+            if fact.concept == "revenue"} == {(2025, "Q1", "本期发生额"), (2024, "Q1", "上期发生额")}
+
+
 def test_isolated_annual_header_does_not_fabricate_comparator():
     facts, _refs = _parse_period([
         Page([

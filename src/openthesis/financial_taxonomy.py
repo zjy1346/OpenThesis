@@ -9,7 +9,7 @@ from .text_normalization import canonical_search_text
 
 # Kept independent from the PDF parser contract so the cache layer can remap
 # only documents/windows whose saved rows were affected by a concept change.
-FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v3-profit-allocation-and-gaps"
+FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v4-statement-note-columns"
 
 
 FINANCIAL_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
@@ -340,7 +340,7 @@ def cost_row_source_is_non_amount(source_row: object) -> bool:
             match = re.search(pattern, source, flags=re.IGNORECASE)
             if match is None:
                 continue
-            suffix = source[match.end():].partition("\n")[0]
+            suffix = _COST_NOTE.sub(" ", source[match.end():].partition("\n")[0])
             number = _COST_ROW_NUMBER.search(suffix)
             label_suffix = suffix[:number.start()] if number else suffix[:120]
             if cost_row_is_non_amount(alias + label_suffix):
@@ -371,7 +371,8 @@ _COST_ROW_NUMBER = re.compile(
     r"(?:\(\s*[+-]?\d[\d,]*(?:\.\d+)?\s*\)|[+-]?\d[\d,]*(?:\.\d+)?)"
 )
 _COST_NOTE = re.compile(
-    r"(?:附注[:：]?)?[一二三四五六七八九十]+(?:[、.．]\s*\d{1,3}|[（(]\s*\d{1,3}\s*[）)])"
+    r"(?:附注[:：]?)?(?:[一二三四五六七八九十]+(?:[、.．]\s*\d{1,3}|[（(]\s*\d{1,3}\s*[）)])"
+    r"|[（(]\s*[一二三四五六七八九十]+\s*[）)]\s*\d{1,3}(?![\d.,]))"
     r"(?:[（(]\s*[a-z]\s*[）)])?",
     re.I,
 )

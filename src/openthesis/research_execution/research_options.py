@@ -8,7 +8,12 @@ from typing import Any
 DEPTH_GRAPH = "official-research-348-v1"
 DELIVERY_GRAPH = "official-research-349-v1"
 EVIDENCE_GRAPH = "official-research-350-v1"
-DELIVERY_GRAPHS = frozenset({DELIVERY_GRAPH, EVIDENCE_GRAPH})
+_CUTOFF_DELIVERY_GRAPH = "official-research-351-v1"
+_QUESTION_DELIVERY_GRAPH = "official-research-352-v1"
+STANDARD_DELIVERY_GRAPH = "official-research-353-v1"
+_QUESTION_GRAPHS = frozenset({_QUESTION_DELIVERY_GRAPH, STANDARD_DELIVERY_GRAPH})
+EVIDENCE_GRAPHS = _QUESTION_GRAPHS | {EVIDENCE_GRAPH, _CUTOFF_DELIVERY_GRAPH}
+DELIVERY_GRAPHS = EVIDENCE_GRAPHS | {DELIVERY_GRAPH}
 DEPTH_GRAPHS = DELIVERY_GRAPHS | {DEPTH_GRAPH}
 INTENSITIES = ("brief", "standard", "deep")
 THINKING = ("auto", "off", "low", "medium", "high", "max")
@@ -54,6 +59,12 @@ def depth_options(run: Any) -> dict[str, Any] | None:
     options = research_options(config.get("research_options"), official=True)
     if config["official_graph"] in DELIVERY_GRAPHS:
         options["delivery"] = True
-    if config["official_graph"] == EVIDENCE_GRAPH:
+    if config["official_graph"] in EVIDENCE_GRAPHS:
         options["evidence_to_report"] = True
+    if config["official_graph"] in _QUESTION_GRAPHS | {_CUTOFF_DELIVERY_GRAPH}:
+        options["targeted_cutoff"] = True
+    if config["official_graph"] in _QUESTION_GRAPHS and options["intensity"] == "standard":
+        options["continue_missing_questions"] = True
+        if config["official_graph"] == STANDARD_DELIVERY_GRAPH:
+            options["question_packets"] = True
     return options

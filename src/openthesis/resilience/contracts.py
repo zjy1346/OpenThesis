@@ -24,7 +24,7 @@ _USAGE_TOKEN_COUNT_FIELDS = frozenset({
     "prompttokens", "completiontokens", "totaltokens", "inputtokens", "outputtokens",
     "cachereadinputtokens", "cachewriteinputtokens", "reasoningtokens", "answertokens",
 })
-_RECEIPT_TOKEN_COUNT_FIELDS = frozenset({"outputbudgettokens"})
+_RECEIPT_TOKEN_COUNT_FIELDS = frozenset({"outputbudgettokens", "outputbudgethardlimittokens"})
 
 
 def canonical_json(value: Any) -> str:

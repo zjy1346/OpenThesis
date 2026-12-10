@@ -292,7 +292,7 @@ def readiness_for_report_artifact(
     artifacts = tuple(artifacts)
     readiness = content.get("readiness")
     origin = "recorded_revision" if isinstance(readiness, dict) else "reconstructed_legacy"
-    from .research_execution.research_options import DELIVERY_GRAPHS, EVIDENCE_GRAPH
+    from .research_execution.research_options import DELIVERY_GRAPHS, EVIDENCE_GRAPHS
     recorded_delivery = (content.get("official_graph") in DELIVERY_GRAPHS
         and isinstance(readiness, dict) and isinstance(readiness.get("coverage"), dict)
         and readiness["coverage"].get("contract_version") in READ_COMPATIBLE_VERSIONS
@@ -345,7 +345,7 @@ def readiness_for_report_artifact(
                 financial_period_coverage=financial_period_coverage,
                 intensity=intensity,
                 allow_method_restrictions=content.get("official_graph") in DELIVERY_GRAPHS,
-                explain_partials=content.get("official_graph") == EVIDENCE_GRAPH,
+                explain_partials=content.get("official_graph") in EVIDENCE_GRAPHS,
             )
             mode = str(content.get("mode", ""))
             readiness = assess_report_readiness(

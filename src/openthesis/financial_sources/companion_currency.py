@@ -33,8 +33,11 @@ def _title(text, period, name):
 
 def _cas_basis(text):
     value = canonical_search_text(text)
-    return bool(re.search(r"(?:本公司|本集团|本财务报表|财务报表).{0,130}(?:按照|根据|依据|以)"
-                          r".{0,80}企业会计准则.{0,140}(?:编制|为基础)", value))
+    return bool(re.search(
+        r"(?:本公司|本集团|本财务报表|财务报表).{0,130}(?:按照|根据|依据|以)"
+        r".{0,80}企业会计准则.{0,140}(?:编制|为基础)"
+        r"|(?:本集团|本公司)执行(?:财政部颁布的)?企业会计准则"
+        r"|(?:本集团|本公司)编制的财务报表符合企业会计准则的要求", value))
 
 
 def _source_ref(filing, kind, page, excerpt):
@@ -50,15 +53,21 @@ def original_basis_refs(company, filing, context):
             or filing.company_cik not in {company.cik, company.security_id} or filing.revision != "original"
             or not re.fullmatch(r"[a-f0-9]{64}", filing.content_hash)
             or not re.fullmatch(r"20\d{2}" + _ENDINGS[kind], filing.period_end)
-            or any(item.currency != "CNY" for item in (*context.units.declarations, *context.units.presentation_currencies))):
+            or any(item.currency != "CNY" and item.scope in {"all", "consolidated"}
+                   for item in (*context.units.declarations, *context.units.presentation_currencies))):
         return ()
     period = filing.period_end[:4] + "年" + _PERIOD_NAMES[kind] + "报告"
-    title = next(((page, line.strip()) for page, text in enumerate(context.page_texts[:3], 1)
-                  for line in text.splitlines()
-                  if _title(re.sub(r"全文\s*$", "", line.strip()), period, company.name)), None)
-    if title is None:
+    titles = {}
+    for page, text in enumerate(context.page_texts[:3], 1):
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        for index, line in enumerate(lines):
+            for excerpt in (line, "\n".join(lines[index:index + 2])):
+                issuer = _title(re.sub(r"全文\s*$", "", excerpt), period, company.name)
+                if issuer:
+                    titles.setdefault(issuer, (page, excerpt))
+    if len(titles) != 1:
         return ()
-    identity = _source_ref(filing, "issuer-filing-title", *title)
+    identity = _source_ref(filing, "issuer-filing-title", *next(iter(titles.values())))
     if kind != "H1":
         return (identity,)
     declaration = context.units.currency_for_scope("consolidated")

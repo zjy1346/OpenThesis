@@ -1,6 +1,7 @@
 """Source packets and output ownership for the four-producer official graph."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -114,6 +115,13 @@ def _comparisons(facts):
 def focus_context(context_json, stage_id, required=(), *, options=None):
     """Select whole original units by question and keep all cited dependencies."""
     context = read_source_context(context_json)
+    if options and options.get("question_packets") and stage_id in {"counter-analysis", "final-synthesis"}:
+        from .base_questions import downstream_reading
+        return FrozenSourceContext(downstream_reading(context, required))
+    if (options and options.get("question_packets") and not required
+            and stage_id in {"business-analyst", "financial-analyst"}):
+        from .base_questions import first_reading
+        return FrozenSourceContext(first_reading(context, stage_id))
     explicit = set(required)
     required_facts = {identity.removeprefix("fact:") for identity in explicit}
     facts = context.get("facts", ())
@@ -278,14 +286,122 @@ def split_candidate(stage_id, candidate):
         return {key: deepcopy(value) for key, value in candidate.items() if key.startswith("_")}
     assigned = candidate.get("assigned_role_outputs")
     if isinstance(assigned, dict) and isinstance(assigned.get(stage_id), dict):
-        return deepcopy(assigned[stage_id])
+        return _promote_owned_section_claims(deepcopy(assigned[stage_id]), sections)
     if stage_id == "final-synthesis":
         return deepcopy(candidate)
     projected = {key: deepcopy(candidate[key]) for key in sections if key in candidate}
+    if stage_id == "growth-opportunities" and not isinstance(assigned, dict) and "opportunities" in candidate:
+        # A projected duty can be validated again after a checkpoint or retry.
+        # Its canonical array belongs to this duty alongside the summary.
+        projected["opportunities"] = deepcopy(candidate["opportunities"])
     claims = candidate.get("claims")
     if isinstance(claims, list):
-        projected["claims"] = deepcopy(claims)
+        # Old flat candidate formats have no explicit duty boundaries, so
+        # their root claims remain stage-scoped as before. If explicit sibling
+        # duties are present, keep only claims clearly tied to this projection.
+        if isinstance(assigned, dict) and assigned:
+            section_claim_ids = {
+                claim_id
+                for section in sections
+                for claim_id in (projected.get(section, {}).get("claim_ids", ())
+                                 if isinstance(projected.get(section), dict) else ())
+                if isinstance(claim_id, str)
+            }
+            projected["claims"] = [deepcopy(claim) for claim in claims
+                if isinstance(claim, dict)
+                and (claim.get("section_id") in sections
+                     or isinstance(claim.get("claim_id"), str) and claim.get("claim_id") in section_claim_ids)]
+        else:
+            projected["claims"] = deepcopy(claims)
+    return _promote_owned_section_claims(projected, sections)
+
+
+def _promote_owned_section_claims(projected, sections):
+    """Move claims carried by an owned target into its same duty, once."""
+    claims = projected.get("claims")
+    combined = list(claims) if isinstance(claims, list) else []
+    had_claims = isinstance(claims, list)
+    for section in sections:
+        value = projected.get(section)
+        if not isinstance(value, dict):
+            continue
+        section_claims = value.pop("claims", None)
+        if isinstance(section_claims, list):
+            had_claims = True
+            for claim in section_claims:
+                combined.extend(_legacy_section_claims(claim, section))
+    if not had_claims:
+        return projected
+    unique = []
+    seen = set()
+    for claim in combined:
+        identity_value = claim
+        if isinstance(claim, dict):
+            identity_value = {key: value for key, value in claim.items() if key != "claim_id"}
+        try:
+            identity = json.dumps(identity_value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            identity = None
+        if identity is not None and identity in seen:
+            continue
+        if identity is not None:
+            seen.add(identity)
+        unique.append(claim)
+    projected["claims"] = unique
     return projected
+
+
+def _legacy_section_claims(value, section):
+    """Convert nested quote/inference receipts into the verifier's claim shape."""
+    if not isinstance(value, dict):
+        return [value]
+    if not (isinstance(value.get("quote"), str) or isinstance(value.get("inference"), str)):
+        return [value]
+    refs = value.get("evidence_ids")
+    refs = deepcopy(refs) if isinstance(refs, list) else []
+    claims = []
+    for kind in ("quote", "inference"):
+        text = value.get(kind)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        # The text and source references remain byte-for-byte unchanged; only
+        # the old envelope is projected into the current verifier contract.
+        identity = json.dumps([section, kind, text, refs], ensure_ascii=False,
+                              sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+        claims.append({"claim_id": f"legacy-{digest}", "section_id": section,
+                       "kind": kind, "text": text, "evidence_ids": deepcopy(refs)})
+    return claims or [value]
+
+
+def recover_bound_section_claims(stage_id, candidate, trusted):
+    """Re-present independently cited claims when a mixed paragraph failed verification.
+
+    The caller runs the normal evidence verifier over the resulting projection.
+    A claim link alone cannot confer trust on the discarded paragraph.
+    """
+    claims = candidate.get("claims")
+    if not isinstance(claims, list):
+        return None
+    replacements = {}
+    for section in OWNED_SECTIONS.get(stage_id, ()):
+        if trusted.get(section):
+            continue
+        original = candidate.get(section)
+        ids = original.get("claim_ids", []) if isinstance(original, dict) else []
+        leaves = []
+        for claim in claims:
+            if not isinstance(claim, dict) or claim.get("kind") not in {"inference", "risk"}:
+                continue
+            owner = claim.get("section_id")
+            if owner != section and (owner or not isinstance(ids, list) or claim.get("claim_id") not in ids):
+                continue
+            if (isinstance(claim.get("text"), str) and claim["text"].strip()
+                    and isinstance(claim.get("evidence_ids"), list) and claim["evidence_ids"]):
+                leaves.append({"summary": claim["text"], "evidence_ids": claim["evidence_ids"]})
+        if leaves:
+            replacements[section] = leaves
+    return {**candidate, **replacements} if replacements else None
 
 
 def request_packet(spec, frozen_inputs, dependencies, full_context, local_stages, *, options=None):
@@ -331,6 +447,10 @@ def request_packet(spec, frozen_inputs, dependencies, full_context, local_stages
                 "Use separate fact, calculation and analysis objects; never put an uncited factual assertion in analysis."
             ),
         }
+        if options.get("question_packets") and spec.stage_id in {"financial-analyst", "business-analyst"}:
+            prior["base_question_packet"] = True
+        elif options.get("question_packets"):
+            prior["downstream_question"] = spec.stage_id
         if options.get("delivery"):
             prior["research_depth_contract"]["conclusion_nodes"] = (
                 "Give each distinct judgment one claim ID, body, purpose, source references and "

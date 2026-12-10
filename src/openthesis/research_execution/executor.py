@@ -483,16 +483,24 @@ class StageExecutor:
                     if (ACCEPTED_CONCLUSIONS_INPUT in spec.input_contracts
                             and any(results[key].usable for key in spec.depends_on)):
                         capabilities.add("accepted_stage_findings")
+                    if "source_bound_base_finding" in spec.required_capabilities:
+                        from ..research_content_flow import accepted_source_nodes
+                        if any(accepted_source_nodes(results[key].validation) for key in spec.depends_on
+                               if key in {"business-analyst", "financial-analyst", "growth-opportunities",
+                                          "source-industry-analysis", "accounting-risk-analyst"}):
+                            capabilities.add("source_bound_base_finding")
                     missing_capabilities = list(spec.missing_capabilities(capabilities))
                     stage_input = expected(spec)
                     timeline.setdefault(spec.stage_id, {"depends_on": list(spec.depends_on),
                         "ready_at_epoch": time.time()})
                     if bad_dependencies or missing_capabilities:
+                        no_progress = ("source_bound_base_finding" in missing_capabilities and
+                            all(key in results and results[key].has_candidate for key in ("financial-analyst", "business-analyst")))
+                        code = "STAGE_INPUT_CAPABILITY_UNAVAILABLE" if missing_capabilities else "STAGE_DEPENDENCY_UNAVAILABLE"
                         result = StageResult(spec.stage_id, spec.identity, stage_input, {},
                                              StageValidation(False, state="needs_action", issues=tuple(
                                                  [*bad_dependencies, *missing_capabilities])),
-                                             digest({}), "STAGE_INPUT_CAPABILITY_UNAVAILABLE" if missing_capabilities
-                                                 else "STAGE_DEPENDENCY_UNAVAILABLE",
+                                             digest({}), "MODEL_BASE_NO_PROGRESS" if no_progress else code,
                                              execution_fingerprint=fingerprints.get(spec.stage_id, execution_fingerprint))
                         checkpoint(result)
                         results[spec.stage_id] = result

@@ -161,12 +161,54 @@ def _opportunity_items(value: object) -> list[object]:
     if isinstance(value, dict):
         if isinstance(value.get("opportunities"), list):
             return list(value["opportunities"])
+        if isinstance(value.get("items"), list):
+            return [_legacy_growth_item(item) for item in value["items"]]
+        # Official-source field repairs historically returned the owned field
+        # under its name; older receipts also use ``items`` instead of the
+        # canonical ``opportunities`` key. Keep these structural mappings
+        # lossless and let the same validation below inspect every item.
+        nested = value.get("growth_opportunities")
+        if isinstance(nested, dict):
+            if isinstance(nested.get("opportunities"), list):
+                return list(nested["opportunities"])
+            if isinstance(nested.get("items"), list):
+                return [_legacy_growth_item(item) for item in nested["items"]]
         if "title" in value or "mechanism" in value:
             return [value]
         return []
     if isinstance(value, list):
         return list(value)
     return []
+
+
+def has_growth_items(value: object) -> bool:
+    """A summary or a list of citations alone cannot describe an opportunity."""
+    return any(isinstance(item, dict) and all(
+        isinstance(item.get(field), str) and item[field].strip() for field in ("title", "mechanism")
+    ) for item in _opportunity_items(value))
+
+
+def _legacy_growth_item(value: object) -> object:
+    """Map a named legacy growth item without adding analytical estimates."""
+    if not isinstance(value, dict) or not isinstance(value.get("summary"), str):
+        return value
+    summary = value["summary"].strip()
+    # The older receipt used a compact ``title：mechanism`` string. Split only
+    # at the first explicit separator and preserve both pieces verbatim.
+    separator = next((index for index, char in enumerate(summary) if char in "：:"), None)
+    if separator is None:
+        return value
+    title = summary[:separator].strip()
+    mechanism = summary[separator + 1:].strip()
+    if not title or not mechanism:
+        return value
+    mapped = dict(value)
+    mapped["title"] = mapped.get("title") or title
+    mapped["mechanism"] = mapped.get("mechanism") or mechanism
+    if "supporting_evidence_ids" not in mapped and isinstance(mapped.get("evidence_ids"), list):
+        mapped["supporting_evidence_ids"] = list(mapped["evidence_ids"])
+    mapped.setdefault("evidence_grade", "U")
+    return mapped
 
 
 def normalize_growth_output(
@@ -184,7 +226,12 @@ def normalize_growth_output(
             else "增长机会输出必须是 JSON 对象。"
         )
     raw_items = _opportunity_items(output)
-    if isinstance(output, dict) and "opportunities" not in output:
+    has_canonical = isinstance(output, dict) and (
+        isinstance(output.get("opportunities"), list) or isinstance(output.get("items"), list))
+    if isinstance(output, dict) and isinstance(output.get("growth_opportunities"), dict):
+        wrapped = output["growth_opportunities"]
+        has_canonical = has_canonical or isinstance(wrapped.get("opportunities"), list) or isinstance(wrapped.get("items"), list)
+    if isinstance(output, dict) and not has_canonical:
         issues.append(
             "Growth output is missing the opportunities array."
             if english
@@ -236,8 +283,10 @@ def normalize_growth_output(
             )
             grade = "U"
 
-        probability = _probability_pair(raw.get("probability_range"))
-        if probability is None:
+        raw_probability = raw.get("probability_range")
+        probability = _probability_pair(raw_probability)
+        probability_unspecified = raw_probability is None or raw_probability == [] or raw_probability == ""
+        if probability is None and not (grade == "U" and probability_unspecified):
             issues.append(
                 f"Growth opportunity {index} has an invalid probability range."
                 if english
@@ -245,11 +294,13 @@ def normalize_growth_output(
             )
 
         horizon: int | None
+        raw_horizon = raw.get("time_horizon_years")
         try:
-            horizon = int(raw.get("time_horizon_years"))
+            horizon = int(raw_horizon)
         except (TypeError, ValueError):
             horizon = None
-        if horizon is None or not 1 <= horizon <= 20:
+        horizon_unspecified = raw_horizon is None or raw_horizon == ""
+        if (horizon is None or not 1 <= horizon <= 20) and not (grade == "U" and horizon_unspecified):
             issues.append(
                 f"Growth opportunity {index} has an invalid time horizon."
                 if english

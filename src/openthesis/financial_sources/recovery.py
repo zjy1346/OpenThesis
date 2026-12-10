@@ -136,6 +136,7 @@ class DurableOfficialSource:
                 code = getattr(exc, "code", "")
                 if code in _TRANSIENT_SOURCE_CODES or code in _SOURCE_ERROR_ACTIONS:
                     raise RecoveryError(code, transient=code in _TRANSIENT_SOURCE_CODES,
+                        retry_after=float(getattr(exc, "retry_after", 0.0) or 0.0),
                         needs_action=_SOURCE_ERROR_ACTIONS.get(code, "retry_official_source")) from exc
                 raise
             value = {"operation": operation, "input_digest": frozen_input, "result": result}
@@ -165,9 +166,10 @@ class DurableOfficialSource:
             action = RecoveryAction("official-" + phase, "1", (target,), frozen_input,
                 "official-source-proof-v1", configuration_fingerprint=configuration,
                 provider_id="official-disclosure",
-                estimated_usage=Usage(calls=128 if phase == "initial" else 8, seconds=60))
+                estimated_usage=Usage(calls=1, seconds=60))
             registry.register(Strategy(action.strategy_id, action.strategy_version, action.verifier_id,
-                produce, verify, lambda _plan, _action: True))
+                produce, verify, lambda _plan, _action: True,
+                max_remote_calls=128 if phase == "initial" else 8))
             # The initial acquisition is not one of the eight extra repairs.
             # Initial + one repair + one transient retry = at most 3 attempts.
             limits = (RecoveryLimits(automatic_actions=1, transient_retries=0, calls=128,

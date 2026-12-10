@@ -20,7 +20,6 @@ from typing import Any, Callable, Protocol, Sequence
 import hashlib
 import inspect
 import json
-import math
 import multiprocessing as mp
 import os
 import queue
@@ -34,7 +33,7 @@ import types
 # Kept stable for cache-key continuity. Targeted taxonomy dependency is stored
 # separately in each cache payload so unaffected ASTs remain reusable.
 _PDF_TAXONOMY_VERSION = "canonical-taxonomy-v1"
-_PDF_CACHE_POLICY_VERSION = "parse-cache-v7-source-basis-and-quarter-columns"
+_PDF_CACHE_POLICY_VERSION = "parse-cache-v11-ruled-glyph-amounts"
 
 
 @dataclass
@@ -110,6 +109,7 @@ from .financial_taxonomy import (
 )
 from .financial_sources.document_units import DocumentUnitResolution, discover_document_units
 from .financial_sources.pdf_document_units import read_document_context, read_document_units
+from .financial_sources.pdf_words import printed_page_halves, statement_page_words
 from .financial_sources.statement_periods import (
     StatementPeriodDeclaration, chinese_month_interval, period_gap_evidence,
     statement_period_declarations, statement_period_gaps,
@@ -186,6 +186,11 @@ class PdfCellAST:
     top: float
     x1: float
     bottom: float
+    baseline: float | None = None
+
+    @property
+    def line_position(self):
+        return self.top if self.baseline is None else self.baseline
 
 
 def _reading_order_cells(cells: Sequence[PdfCellAST]) -> tuple[PdfCellAST, ...]:
@@ -196,8 +201,8 @@ def _reading_order_cells(cells: Sequence[PdfCellAST]) -> tuple[PdfCellAST, ...]:
     Use the same 2.5-point line band as the positioned-word collector.
     """
     bands: list[list[PdfCellAST]] = []
-    for cell in sorted(cells, key=lambda item: (item.top, item.x0)):
-        if bands and cell.top - bands[-1][0].top <= 2.5:
+    for cell in sorted(cells, key=lambda item: (item.line_position, item.x0)):
+        if bands and cell.line_position - bands[-1][0].line_position <= 2.5:
             bands[-1].append(cell)
         else:
             bands.append([cell])
@@ -218,11 +223,13 @@ class PdfRowAST:
 def _positioned_pdf_rows(words) -> tuple[PdfRowAST, ...]:
     """Shared positioned row reader for initial extraction and local repair."""
     bands: list[list[PdfCellAST]] = []
+    if any("baseline" in word for word in words):
+        words = sorted(words, key=lambda word: (word.get("baseline", word["top"]), word["x0"]))
     for word in words:
         cell = PdfCellAST(str(word.get("text", "")).strip(), float(word.get("x0", 0)),
-            float(word.get("top", 0)), float(word.get("x1", 0)), float(word.get("bottom", 0)))
+            float(word.get("top", 0)), float(word.get("x1", 0)), float(word.get("bottom", 0)), word.get("baseline"))
         if cell.text:
-            if bands and abs(cell.top - bands[-1][0].top) <= 2.5:
+            if bands and abs(cell.line_position - bands[-1][0].line_position) <= 2.5:
                 bands[-1].append(cell)
             else:
                 bands.append([cell])
@@ -484,7 +491,7 @@ class _CheckpointPdfDocumentSession:
             self.diagnostics['pdf_open_elapsed_seconds'] += time.monotonic() - started
         started = time.monotonic()
         page = self.pdf.pages[number - 1]
-        words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
+        words = statement_page_words(page)
         text = (page.extract_text() or '') if words else ''
         self.diagnostics['geometry_extracted_pages'] += 1
         self.diagnostics['geometry_extract_elapsed_seconds'] += time.monotonic() - started
@@ -2018,6 +2025,7 @@ def _page_sections(
     rules: FinancialRulesSnapshot | None = None,
     chapter_unit: PdfTableContext | None = None,
     document_units: DocumentUnitResolution | None = None,
+    *, printed_spread: bool = False,
 ) -> tuple[PdfPageSection, ...]:
     """Pure page-context state transition used by the PDF adapter.
 
@@ -2137,14 +2145,24 @@ def _page_sections(
             continuation_title = bool(re.search(
                 r"续|continued|continuation|cont[\s.'’_-]*d", title_text
             ))
+            # A spread can repeat a full title and identical year columns on
+            # its right half without reprinting the monetary declaration.
+            same_spread_table = bool(
+                printed_spread and previous and previous.unit_evidence_page is not None
+                and 0 <= page_number - previous.unit_evidence_page <= 2
+                and previous.last_page in (page_number, page_number - 1)
+                and previous.statement_evidence == section_rows[0].text
+                and len(periods) >= 2 and len(periods) == len(previous.periods)
+                and all(col.year > 0 and (col.year, col.header) == (old.year, old.header)
+                        for col, old in zip(periods, previous.periods))
+                and (not local_currency or local_currency == previous.currency))
             can_inherit_unit = bool(
                 previous
                 and previous.statement == statement
                 and previous.scope == scope
-                and previous.last_page + 1 == page_number
                 and not section_explicit
                 and previous.unit_explicit
-                and continuation_title
+                and (same_spread_table or previous.last_page + 1 == page_number and continuation_title)
             )
             can_inherit_chapter_unit = bool(
                 not can_inherit_unit
@@ -2678,7 +2696,16 @@ def _completes_known_label(prefix: str, suffix: str, rules: FinancialRulesSnapsh
     concatenated fragments match the prefix and suffix of one registered
     canonical label; arbitrary nearby text must remain a separate row.
     """
-    prefix_compact = _label_compact(prefix)
+    # Formal income statements often prefix allocation rows with ``1.`` or
+    # ``2.``. That ordinal is a row number, not part of the financial label.
+    # Remove it only for the bounded label-completion comparison. The
+    # verbatim source remains on the resulting fact.
+    prefix_for_match = re.sub(
+        r"^\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*[.．、)）]\s*",
+        "",
+        prefix,
+    )
+    prefix_compact = _label_compact(prefix_for_match)
     suffix_compact = _label_compact(suffix)
     if (
         not prefix_compact
@@ -2688,17 +2715,31 @@ def _completes_known_label(prefix: str, suffix: str, rules: FinancialRulesSnapsh
         or _known_label(suffix, rules)
     ):
         return False
-    return any(
-        normalized.startswith(prefix_compact)
-        and normalized.endswith(suffix_compact)
-        and len(normalized) >= len(prefix_compact) + len(suffix_compact)
-        for labels in _labels_for_rules(rules).values()
-        for label in labels
-        if (normalized := _label_compact(label))
-    )
+    for labels in _labels_for_rules(rules).values():
+        for label in labels:
+            normalized = _label_compact(label)
+            if not normalized.startswith(prefix_compact):
+                continue
+            remainder = normalized[len(prefix_compact):]
+            if not remainder:
+                continue
+            if (
+                normalized.endswith(suffix_compact)
+                and len(normalized) >= len(prefix_compact) + len(suffix_compact)
+            ):
+                return True
+            # Some statements place the end of a recognized label before a
+            # parenthetical accounting qualifier on the following visual
+            # line. Accept it when the suffix starts with the exact missing
+            # label fragment, even when the source line carries that
+            # qualifier after the fragment.
+            if len(remainder) <= 12 and suffix_compact.startswith(remainder):
+                return True
+    return False
 
 
-def _merge_visual_rows(rows: Sequence[PdfRowAST], start: int, rules: FinancialRulesSnapshot | None = None) -> PdfRowAST:
+def _merge_visual_rows(rows: Sequence[PdfRowAST], start: int, rules: FinancialRulesSnapshot | None = None,
+                       *, subtotal_bounds=frozenset()) -> PdfRowAST:
     """Merge at most three tightly-spaced visual rows from one table row.
 
     The merge is deliberately conservative.  Rows must overlap or be within
@@ -2746,6 +2787,8 @@ def _merge_visual_rows(rows: Sequence[PdfRowAST], start: int, rules: FinancialRu
             break
         previous = variants[-1]
         candidate = rows[index]
+        if candidate.bbox in subtotal_bounds:
+            break
         vertical_gap = candidate.top - previous.bbox[3]
         if vertical_gap > 6.5 or candidate.top < previous.top:
             break
@@ -5520,6 +5563,7 @@ class FinancialIngestionEngine:
             source_hash=actual_hash, progress=progress)
         observation["document_text_context_elapsed_seconds"] = round(time.monotonic() - document_context_started, 4)
         observation["context_completed_pages"] = document_context.completed_pages
+        observation.update(document_context.timings)
         observation["pdf_worker_diagnostics"] = list(document_context.worker_diagnostics)
         from .financial_sources.document_catalog import (
             candidate_pages_from_catalog,
@@ -6101,17 +6145,25 @@ class FinancialIngestionEngine:
                     return [], period_gap_evidence(filing, statement_period_gaps(observed_pages))
             total_pages = len(document_texts) if page_data is not None else len(pdf.pages)
             page_numbers = sorted(candidate_pages) if candidate_pages is not None else range(1, total_pages + 1)
-            for page_number in page_numbers:
-                if page_number < 1 or page_number > total_pages:
-                    continue
-                if page_data is not None:
-                    words, page_text = page_data(page_number)
-                else:
-                    page = pdf.pages[page_number - 1]
-                    words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
-                    page_text = (page.extract_text() or '') if words else ''
-                if not words:
-                    continue
+            def reading_regions():
+                for number in page_numbers:
+                    if not 1 <= number <= total_pages:
+                        continue
+                    if page_data is not None:
+                        words, text = page_data(number)
+                    else:
+                        page = pdf.pages[number - 1]
+                        words = statement_page_words(page)
+                        text = (page.extract_text() or '') if words else ''
+                    halves = printed_page_halves(words)
+                    if halves:
+                        for side in halves:
+                            yield number, side, "\n".join(row.text for row in _positioned_pdf_rows(side)), True
+                    elif words:
+                        yield number, words, text, False
+
+            previous_region: tuple[int, str] | None = None
+            for page_number, words, page_text, split_page in reading_regions():
                 observed_rows = self._page_observations.load(filing.content_hash, page_number, words)
                 if observed_rows is None:
                     rows = _positioned_pdf_rows(words)
@@ -6134,23 +6186,27 @@ class FinancialIngestionEngine:
                     disclosure_refs.extend(observed_refs)
                     note_facts, note_refs = extract_note_candidates(company,
                         replace(filing, period_end=manifest.period_end, fiscal_period=manifest.fiscal_period),
-                        page_number, document_units.note_text_for_page(page_number) or page_text,
+                        page_number, page_text if split_page else document_units.note_text_for_page(page_number) or page_text,
                         page_bbox, document_units.note_for_page(page_number),
                         continuation=document_units.note_continuation_for_page(page_number), positioned_rows=rows)
                     disclosure_facts.extend(note_facts)
                     disclosure_refs.extend(note_refs)
                     prior_text = document_texts[page_number - 2] if document_texts and page_number > 1 else ""
-                    current_text = document_texts[page_number - 1] if document_texts else page_text
+                    if split_page:
+                        prior_text = previous_region[1] if previous_region and previous_region[0] in (
+                            page_number - 1, page_number) else ""
+                    current_text = document_texts[page_number - 1] if document_texts and not split_page else page_text
                     product_facts, product_refs = extract_product_candidates(
                         company, replace(filing, period_end=manifest.period_end, fiscal_period=manifest.fiscal_period),
                         page_number, current_text, prior_text, page_bbox)
                     disclosure_facts.extend(product_facts)
                     disclosure_refs.extend(product_refs)
+                previous_region = (page_number, page_text)
                 sections = _page_sections(
                     previous, page_text, rows, page_number,
                     "CNY" if document_units.statutory_presentation else company.reporting_currency,
                     rules, chapter_unit,
-                    document_units,
+                    document_units, printed_spread=split_page,
                 )
                 for section in sections:
                     context = section.context
@@ -6215,7 +6271,10 @@ class FinancialIngestionEngine:
                         and manifest.fiscal_period == 'Q1' and manifest.period_end.endswith('-03-31')
                         and statement in {'income_statement', 'cash_flow', 'comprehensive_income'}
                         and scope == 'consolidated' and not section.summary and bool(context.statement_evidence)
-                        and {column.relative_period for column in columns} == {'current', 'prior'})
+                        and {column.relative_period for column in columns} == {'current', 'prior'}
+                        and any(column.relative_period == 'prior' and re.sub(r'\s+', '', column.header)
+                                in {'上期发生额', '上期金额', '上年同期发生额', '上年同期金额'}
+                                for column in columns))
                     if manifest.fiscal_period in {'FY', 'CY', 'ANNUAL'} or cumulative_title or first_quarter_flow:
                         # These formal flows cover a defined filing interval.
                         # Keep the paired original headers and column geometry.
@@ -6291,6 +6350,7 @@ class FinancialIngestionEngine:
                     equity_totals = _equity_group_total_rows(
                         table.rows, columns, int(manifest.period_end[:4])
                     ) if statement == "balance_sheet" and not summary_page else {}
+                    subtotal_bounds = equity_totals.keys() | revenue_totals.keys()
                     consumed_visual_rows = set()
                     for row_index, row in enumerate(table.rows):
                         if row.bbox in consumed_visual_rows:
@@ -6303,7 +6363,7 @@ class FinancialIngestionEngine:
                                 columns = inherited_summary_columns
                         if revision_boundary is not None and row_index >= revision_boundary:
                             continue
-                        merged_row = _merge_visual_rows(table.rows, row_index, rules)
+                        merged_row = _merge_visual_rows(table.rows, row_index, rules, subtotal_bounds=subtotal_bounds)
                         if merged_row.cells != row.cells:
                             # The tail of one wrapped source row is not a new
                             # generic ROE/net-income row. Re-emitting it would

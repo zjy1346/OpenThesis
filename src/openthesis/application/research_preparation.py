@@ -230,10 +230,19 @@ class NewResearchPreparer:
                 if callable(with_disclosures):
                     admitted = with_disclosures(evidence)
                 if not admitted.research_ready and not has_sourced_disclosure(evidence):
+                    recovery = prepared.recovery_outcome
+                    recovery_code = recovery.diagnostic_code if recovery else ""
+                    # A typed source or integrity result is more specific than
+                    # the admission scanner's generic blocked-readiness result.
+                    # Keep scanner guidance for otherwise unclassified input.
+                    scanner_code = scanner_diagnostic_code(admitted.diagnostics)
+                    if (recovery_code and (recovery_code != "FILING_DATA_QUALITY_FAILED"
+                            or recovery.state.value == "blocked_integrity")):
+                        unavailable_code = recovery_code
+                    else:
+                        unavailable_code = scanner_code or recovery_code or "FILING_DATA_QUALITY_FAILED"
                     raise ResearchPreparationUnavailable(
-                        scanner_diagnostic_code(admitted.diagnostics)
-                        or (prepared.recovery_outcome.diagnostic_code if prepared.recovery_outcome else "")
-                        or "FILING_DATA_QUALITY_FAILED", outcome=prepared.recovery_outcome)
+                        unavailable_code, outcome=recovery)
                 profile, capabilities = admitted.profile, admitted.capability_map
                 scope_gaps = financial_scope_gaps(facts, filings, subject)
                 download_errors = {}
@@ -312,6 +321,22 @@ class NewResearchPreparer:
             if targets and filing.accession_number not in targets:
                 continue
             if filing.accession_number in existing:
+                case = existing[filing.accession_number]
+                action = next(iter(error.outcome.next_actions), "repair_required_official_evidence")
+                if (error.outcome.state.value == "waiting_external"
+                        and case.get("error_code") == error.code
+                        and case.get("next_action") != action):
+                    # Acquisition initially records a generic retry. Preserve
+                    # the exact typed source recovery action when preparation
+                    # has classified the same failure more specifically.
+                    self.storage.save_financial_recovery_case(
+                        run_id=recovery_run, company_cik=key,
+                        accession_number=filing.accession_number,
+                        document_hash=case.get("document_hash") or filing.content_hash,
+                        pages=case.get("pages", ()), fields=case.get("fields", ()),
+                        stage=case.get("stage") or stage, error_code=error.code,
+                        next_action=action, status=case.get("status", "open"),
+                        diagnostics=case.get("diagnostics", {}))
                 continue  # Do not overwrite a precise parser/source diagnosis with a global scope gate.
             if error.code == 'FILING_RESEARCH_SCOPE_CONFIRMATION_REQUIRED':
                 continue  # A research-cohort gap is not a failed PDF for every healthy original.

@@ -27,7 +27,7 @@ import { TaskQuickPanel } from "./features/tasks/TaskQuickPanel";
 import { TaskNotices, type TaskNotice } from "./features/tasks/TaskNotices";
 import { getResearchTaskCopy } from "./features/tasks/researchTasksCopy";
 import { matchesTaskFilter, reportAction, taskFilterFor, taskStatus, type TaskFilter } from "./features/tasks/taskPresentation";
-import { CoreStartup } from "./components/CoreStartup";
+import { CoreStartup, startupAction } from "./components/CoreStartup";
 import { AboutView } from "./features/about/AboutView";
 import { HelpView } from "./features/help/HelpView";
 import { HistoryView } from "./features/history/HistoryView";
@@ -224,11 +224,15 @@ export default function App() {
     <h3>{copy.storageRecoveryTitle}</h3>
     <p>{copy.storageRecoverySummary}</p>
   </section>;
-  const activeReportTask = report && tasks.items.find((task) => task.run_id === report.run_id && !matchesTaskFilter(task.state, "ended"));
+  const reportTask = report && (tasks.items.find((task) => task.job_id === report.report_task?.job_id)
+    ?? tasks.items.find((task) => task.run_id === report.run_id && !matchesTaskFilter(task.state, "ended"))
+    ?? report.report_task);
+  const activeReportTask = reportTask && !matchesTaskFilter(reportTask.state, "ended") ? reportTask : null;
   const reportActionProps = storageRecoveryRequired ? { suppressResearchActions: true }
     : activeReportTask ? {
       suppressResearchActions: !matchesTaskFilter(activeReportTask.state, "attention"),
-      taskAction: { label: taskCopy.viewTask, open: () => openTask(activeReportTask.job_id, activeReportTask.state) },
+      taskAction: { label: taskCopy.viewTask, open: () => openTask(activeReportTask.job_id, activeReportTask.state),
+        inProgress: matchesTaskFilter(activeReportTask.state, "active") },
       // The task owns its generic resume and approvals. An explicit
       // stage-level recovery with the report's remote-billing warning is
       // still available when the durable plan permits it.
@@ -253,6 +257,7 @@ export default function App() {
   const navigateTo = (id: ViewId) => {
     setQuickOpen(false);
     if (id === "new-research") setDraftOpened(true);
+    if (id === "history") void refreshBootstrap();
     setActiveView(id);
     if (!drawerPinned) setDrawerHovered(false);
   };
@@ -379,12 +384,15 @@ export default function App() {
           </div>
         </header>
         {error && error.kind !== "report-unavailable" && <div className="error-banner" role="alert" data-tone={error.kind === "research-failed" && error.code === "NO_FILINGS_AVAILABLE" ? "notice" : undefined}>
-          <span>{storageRecoveryRequired ? copy.storageRecoveryRequired : error.detail ?? copy.coreUnavailable}</span>
+          <span>{storageRecoveryRequired ? copy.storageRecoveryRequired : error.detail
+            ?? (error.kind === "core-unavailable" ? startupAction(error.code, language) : undefined)
+            ?? copy.coreUnavailable}</span>
           {!storageRecoveryRequired && <div className="error-actions">
               {error.kind === "research-failed" && error.code?.startsWith("VISION_") && (
                 <button type="button" onClick={() => setActiveView("settings")}>{copy.openVisionSettings}</button>
               )}
               {canRetry && <button type="button" onClick={() => void retryResearch()}>{error.kind === "research-failed" ? copy.retryFetch : copy.retry}</button>}
+              {!bootstrap && error.kind === "core-unavailable" && <button type="button" onClick={() => window.location.reload()}>{copy.retry}</button>}
               {canRetry && error.kind === "research-failed" && error.code === "FILING_RESEARCH_SCOPE_CONFIRMATION_REQUIRED" &&
                 <button type="button" onClick={() => void retryResearch(true)}>{language === "en" ? "Research available material only" : language === "zh-Hant" ? "僅用現有資料研究" : "仅用现有资料研究"}</button>}
               {error.kind === "research-failed" && error.disclosureUrl && <button type="button" onClick={() => void openFailedDisclosure()}><ExternalLink size={14} />{copy.officialDisclosure}</button>}
@@ -456,7 +464,7 @@ export default function App() {
                 .replace("{code}", reportLoadState.code)}</p>
               <div className="error-actions">
                 <button type="button" onClick={() => void retryReportRead()}>{copy.retryReportRead}</button>
-                <button type="button" onClick={() => setActiveView("history")}>{copy.returnResearchHistory}</button>
+                <button type="button" onClick={() => navigateTo("history")}>{copy.returnResearchHistory}</button>
               </div>
             </section>
           ) : (

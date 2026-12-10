@@ -250,7 +250,20 @@ class AssertionSession:
     def classify(self, claim: Mapping[str, Any], records: list[dict[str, Any]]) -> str:
         text = str(claim.get("text") or claim.get("conclusion") or claim.get("argument") or "").strip()
         records = [record for record in records if _asserted_scope_matches(claim, record)]
-        sources = [source_identity(record) for record in records if source_text(record)]
+        sources = []
+        for record in records:
+            if not source_text(record):
+                continue
+            # Ingested financial cells use accession_number/source_page while
+            # filing passages use document_id/page. Preserve the original cell's
+            # identity when a judgment cites both kinds of evidence.
+            if (self.local_research and record.get("kind") == "financial_fact"
+                    and record.get("validation_status") == "VERIFIED" and record.get("usage_status") == "canonical_research"
+                    and record.get("accession_number") and record.get("source_url")
+                    and type(record.get("source_page")) is int and record["source_page"] > 0):
+                record = {**record, "document_id": record.get("document_id") or record["accession_number"],
+                          "page": record["source_page"]}
+            sources.append(source_identity(record))
         if not text or not sources:
             return "insufficient_evidence"
         # Duplicate or absent identities cannot be made unambiguous by a model.
@@ -348,7 +361,13 @@ def source_bound_analysis(text: str, evidence_ids: list[str]) -> bool:
         # unrelated business premise just because it names a metric.
         checks = (source.get("document_id") and source.get("raw_text") and source.get("company_cik")
                   and source.get("end_date") for source in query["sources"])
-        return all(checks) if session.local_research else any(checks)
+        if session.local_research:
+            sources = query["sources"]
+            # Financial cells can support numeric premises alongside a filing,
+            # but cannot turn an unrelated business assertion into a finding.
+            return (all(checks) and len({s["company_cik"] for s in sources}) == 1
+                    and any(not s["evidence_id"].startswith("fact:") for s in sources))
+        return any(checks)
     return False
 
 

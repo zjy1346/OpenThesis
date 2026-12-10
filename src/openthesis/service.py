@@ -10,6 +10,7 @@ import math
 import json
 import locale
 import re
+import sqlite3
 import threading
 import time
 import traceback
@@ -1144,10 +1145,18 @@ class AppService:
         } if isinstance(raw_revision, dict) else None
         from .financial_metric_policy import project_metric_artifacts
         artifacts = project_metric_artifacts(artifacts, company, run_id=run_id)
+        try:
+            report_task = self.storage.active_research_job_for_run(run_id)
+        except sqlite3.Error:
+            report_task = None
+        projection_status = str(run.get("status") or "")
+        if report_task and not artifacts:
+            task_state = report_task["state"]
+            projection_status = "running" if task_state in {"queued", "running", "cancelling"} else "interrupted"
         snapshot = ReportReadSnapshot(
             run_id=run_id,
             company_name=str(run.get("name") or ""),
-            run_status=str(run.get("status") or ""),
+            run_status=projection_status,
             artifacts=artifacts,
             continuity=continuity,
             language=report_language,
@@ -1162,9 +1171,9 @@ class AppService:
             try:
                 safe = SafeReportAssembler().assemble(
                     run_id=run_id, company_name=str(run.get("name") or ""),
-                    status=str(run.get("status") or ""), artifacts=artifacts,
+                    status=projection_status, artifacts=artifacts,
                     continuity=continuity, language=report_language,
-                    renderer_error="report_projection_failed",
+                    renderer_error="report_projection_failed", include_technical=include_technical,
                 )
             except Exception as exc:
                 raise ReportReadError("REPORT_PROJECTION_FAILED") from exc
@@ -1276,6 +1285,7 @@ class AppService:
             "ticker": run["ticker"],
             "company_name": run["name"],
             "status": run["status"],
+            "report_task": report_task,
             "report_language": report_language,
             "market": str(company.get("market", "US")),
             "exchange": str(company.get("exchange", "")),
@@ -2172,7 +2182,7 @@ class AppService:
         selected_pack = self._select_pack(str(request.get("pack_id", "")))
         report_language = normalize_language(self.preferences().get("report_language", "zh-CN"))
         from .research_execution.registry import OFFICIAL_RESEARCH_PACK
-        from .research_execution.research_options import EVIDENCE_GRAPH, DEPTH_GRAPH, research_options
+        from .research_execution.research_options import STANDARD_DELIVERY_GRAPH, DEPTH_GRAPH, research_options
         options = research_options(request.get("research_options"),
                                    official=selected_pack.pack_id == OFFICIAL_RESEARCH_PACK, strict=True)
         self.storage.save_company(company)
@@ -2199,7 +2209,7 @@ class AppService:
                 "research_pack_content_identity": selected_pack.content_hash,
                 "annual_history_years": _research_history_years(request, selected_pack),
                 "run_envelope": envelope,
-                **({"official_graph": EVIDENCE_GRAPH if mode == "company" else DEPTH_GRAPH,
+                **({"official_graph": STANDARD_DELIVERY_GRAPH if mode == "company" else DEPTH_GRAPH,
                     "research_options": options} if options else {}),
             },
         )
@@ -2420,9 +2430,11 @@ class AppService:
                         self._continuity.checkpoint(job.run_id, "created", StageOutcome.COMPLETE)
                     from .research_execution.call_budget import prepare_external_plan
                     from .research_execution.registry import is_compact_official_run
+                    from .research_execution.research_options import depth_options
                     with self.storage.connect() as db:
                         prepare_external_plan(db, job.run_id, request.get("run_envelope"),
-                                              compact=is_compact_official_run(job.run))
+                                              compact=is_compact_official_run(job.run)
+                                              and not (depth_options(job.run) or {}).get("question_packets"))
                     self._run_research(job, request)
             elif job.operation_type in {"financial_retry", "financial_rebuild"}:
                 self._run_financial_retry_job(job, job.run_id, job.operation_type == "financial_rebuild")
@@ -2444,6 +2456,11 @@ class AppService:
                     # The worker finishing is not complete research. Yield
                     # through the existing durable checkpoint path so the
                     # attention count, filter and resume capability agree.
+                    if not job.error_code:
+                        from .report_revisions import resolve_report_artifact
+                        artifact = resolve_report_artifact(self.storage.read_report_snapshot(job.run_id)["records"]) or {}
+                        if artifact.get("content", {}).get("report", {}).get("provider_error_code") == "MODEL_BASE_NO_PROGRESS":
+                            raise ResearchTaskYield("MODEL_BASE_NO_PROGRESS")
                     raise ResearchTaskYield(job.error_code or "RESEARCH_INCOMPLETE")
             if job.error_code in {"MODEL_CONFIGURATION_CHANGED", "MODEL_CONFIGURATION_ERROR",
                                   "MODEL_UNAUTHORIZED", "MODEL_RUN_PLAN_REQUIRES_APPROVAL",
@@ -2626,7 +2643,7 @@ class AppService:
         return {"job_id": job_id, "archived": True}
 
     def shutdown_research_tasks(self, *, timeout: float = 10.0) -> dict:
-        self.storage.set_research_queue_paused(True)
+        self.storage.set_research_queue_paused(True, for_shutdown=True)
         with self._jobs_lock:
             for job in self._jobs.values():
                 if job.state in {"running", "cancelling"}:
@@ -3284,6 +3301,10 @@ def _research_data_message(code: str, language: str) -> str:
             "DOCUMENT_CONTEXT_LOCAL_UNAVAILABLE": "本地财报预读暂时不可用，尚无法读取表头与期间；这不代表财务字段冲突。请检查本地运行环境，或配置并授权云端识别后继续。",
             "NO_FILINGS_AVAILABLE": "官方披露平台暂未提供该公司的可用财务报告。公司可能尚未发布定期报告，或当前没有符合条件的报告。",
             "FILING_FETCH_FAILED": "未能完成官方财报数据获取。请检查网络后重新获取，或打开官方披露平台核对。",
+            "SOURCE_NETWORK_UNAVAILABLE": "无法连接官方披露平台，尚未取得财报文件。请检查网络后重试。",
+            "REMOTE_TRANSPORT_FAILED": "连接官方来源时传输失败，尚未取得可用财报文件。请检查网络后重试。",
+            "SOURCE_RATE_LIMITED": "官方披露平台暂时限制了请求。请等待后再重试。",
+            "RECOVERY_PROVIDER_CIRCUIT_OPEN": "官方来源恢复通道因近期连接失败暂时暂停。请等待冷却后重试，或选择其他官方来源。",
             "FILING_CONTENT_UNSAFE": "安全软件阻止了官方财报文件写入。请确认目标目录权限后重试；残缺文件不会进入研究模型。",
             "FILING_STATUS_UNVERIFIED": "官方数据源未返回可验证的财报结果。请稍后重新获取，或打开官方披露平台核对。",
             "FILING_DOWNLOAD_FAILED": "已找到官方财报，但下载未完成。请检查网络后重新获取。",
@@ -3322,6 +3343,10 @@ def _research_data_message(code: str, language: str) -> str:
             "DOCUMENT_CONTEXT_LOCAL_UNAVAILABLE": "Local report pre-reading is unavailable, so headers and periods could not be read; this is not a financial-field conflict. Check the local runtime, or configure and authorize cloud recognition to continue.",
             "NO_FILINGS_AVAILABLE": "The official disclosure platform does not currently provide a usable financial report for this company. The company may not have published a periodic report yet, or no report matches the current criteria.",
             "FILING_FETCH_FAILED": "Official financial-report data could not be retrieved. Check the network and try again, or verify it on the official disclosure platform.",
+            "SOURCE_NETWORK_UNAVAILABLE": "The official disclosure platform could not be reached, so no report file was obtained. Check the network and retry.",
+            "REMOTE_TRANSPORT_FAILED": "Transfer from the official source failed, so no usable report file was obtained. Check the network and retry.",
+            "SOURCE_RATE_LIMITED": "The official disclosure platform is temporarily rate limiting requests. Wait and try again.",
+            "RECOVERY_PROVIDER_CIRCUIT_OPEN": "The official-source recovery route is temporarily paused after recent connection failures. Wait for cooldown or select another official source.",
             "FILING_CONTENT_UNSAFE": "Security software blocked the official financial-report file write. Check the destination permissions and retry; incomplete files are never sent to research models.",
             "FILING_STATUS_UNVERIFIED": "The official source did not return a verifiable financial-report result. Try again later or verify it on the official disclosure platform.",
             "FILING_DOWNLOAD_FAILED": "An official financial report was found, but its download did not complete. Check the network and try again.",
@@ -3360,6 +3385,10 @@ def _research_data_message(code: str, language: str) -> str:
             "DOCUMENT_CONTEXT_LOCAL_UNAVAILABLE": "本機財報預讀暫時無法使用，尚無法讀取表頭與期間；這不代表財務欄位衝突。請檢查本機執行環境，或設定並授權雲端辨識後繼續。",
             "NO_FILINGS_AVAILABLE": "官方披露平台目前沒有提供可用的財報。公司可能尚未發布定期報告，或沒有報告符合目前條件。",
             "FILING_FETCH_FAILED": "無法取得官方財報資料。請檢查網路後重試，或在官方披露平台核對。",
+            "SOURCE_NETWORK_UNAVAILABLE": "無法連線官方披露平台，尚未取得財報檔案。請檢查網路後重試。",
+            "REMOTE_TRANSPORT_FAILED": "連線官方來源時傳輸失敗，尚未取得可用財報檔案。請檢查網路後重試。",
+            "SOURCE_RATE_LIMITED": "官方披露平台暫時限制了請求。請稍後重試。",
+            "RECOVERY_PROVIDER_CIRCUIT_OPEN": "官方來源恢復通道因近期連線失敗暫時暫停。請等待冷卻後重試，或選擇其他官方來源。",
             "FILING_CONTENT_UNSAFE": "安全軟體阻止了官方財報檔案寫入。請確認目標資料夾權限後重試；不完整檔案不會送入研究模型。",
             "FILING_STATUS_UNVERIFIED": "官方來源沒有返回可驗證的財報結果。請稍後重試，或在官方披露平台核對。",
             "FILING_DOWNLOAD_FAILED": "已找到官方財報，但下載未完成。請檢查網路後重試。",

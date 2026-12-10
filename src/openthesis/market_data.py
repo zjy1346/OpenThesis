@@ -17,6 +17,7 @@ from .domain import Company, FilingDocument
 from .official_network import OfficialNetworkPolicy, OfficialNetworkError, OFFICIAL_HOSTS, OFFICIAL_SUFFIXES
 from .resilience.remote import before_remote_request, current_remote_context, managed_remote_failure
 from .download_safety import (
+    IncompletePdfPayload,
     UnsafeDisclosurePayload,
     store_immutable_payload,
     store_immutable_stream,
@@ -36,9 +37,10 @@ from .text_normalization import canonical_search_text, normalize_company_query
 class MarketDataError(OfficialNetworkError):
     """A public-disclosure source could not return a trustworthy result."""
 
-    def __init__(self, message: str, *, code: str = "FILING_FETCH_FAILED"):
+    def __init__(self, message: str, *, code: str = "FILING_FETCH_FAILED", retry_after: float = 0.0):
         super().__init__(message)
         self.code = code
+        self.retry_after = max(0.0, float(retry_after))
 
 
 class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -73,7 +75,7 @@ class OfficialDisclosureHttpClient:
     def __init__(
         self,
         *,
-        timeout_seconds: int = 30,
+        timeout_seconds: int = 45,
         maximum_bytes: int = 150_000_000,
         maximum_attempts: int = 3,
         network_policy: OfficialNetworkPolicy | None = None,
@@ -121,10 +123,14 @@ class OfficialDisclosureHttpClient:
                     require_pdf=target.suffix.lower() == ".pdf",
                 )
             request = self._build_request(url)
+            context = current_remote_context()
+            next_checkpoint = 0.0
             def cancellation_and_budget():
-                context = current_remote_context()
-                if context is not None:
+                nonlocal next_checkpoint
+                now = time.monotonic()
+                if context is not None and now >= next_checkpoint:
                     context.checkpoint()
+                    next_checkpoint = now + 1.0
                 return bool(cancel_check and cancel_check())
             with self._open_with_retry(request, cancel_check=cancel_check) as response:
                 self._validate_url(response.geturl())
@@ -138,6 +144,12 @@ class OfficialDisclosureHttpClient:
                     require_pdf=target.suffix.lower() == ".pdf",
                     cancel_check=cancellation_and_budget,
                 )
+        except IncompletePdfPayload as exc:
+            # A valid PDF header without its final trailer indicates that the
+            # response was cut short. Keep the object rejected, but let the
+            # owning recovery action use its already-authorized transient retry.
+            raise MarketDataError("official disclosure transfer ended before the PDF trailer",
+                                 code="SOURCE_NETWORK_UNAVAILABLE", retry_after=15.0) from exc
         except UnsafeDisclosurePayload as exc:
             raise MarketDataError("official disclosure failed safety validation", code="FILING_CONTENT_UNSAFE") from exc
         except InterruptedError as exc:

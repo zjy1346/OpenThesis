@@ -43,6 +43,10 @@ _YEAR_PATTERNS = (
 )
 _BOUNDARY_RE = re.compile(r"[;；。!?]|,(?!\d)|\.(?=\s|$)")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T.*)?")
+_WRITTEN_DATE_RE = re.compile(
+    r"(?<![0-9])(?P<year>\d{4})(?:-(?P<iso_month>\d{2})-(?P<iso_day>\d{2})(?!\d)"
+    r"|\s*年\s*(?P<month>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*[日号號])")
+_DATE_FIELDS = ("start_date", "end_date", "filed_at", "period_end")
 _INTERIM_LABELS_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:(?P<year>(?:19|20|21)\d{2})\s*(?P<period>H[12]|Q[1-4])|(?P<before>H[12]|Q[1-4])\s*(?P<after>(?:19|20|21)\d{2}))(?![A-Za-z0-9_])",
     re.I,
@@ -65,6 +69,12 @@ class ProseQuantity:
     decimals: int
     text: str
     fiscal_year: str = ""
+    source_date: str = ""
+
+
+def _source_dates(record: Mapping[str, Any]) -> set[str]:
+    return {value[:10] for key in _DATE_FIELDS
+            if isinstance(value := record.get(key), str) and _DATE_RE.fullmatch(value)}
 
 
 def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year: Any = None) -> tuple[ProseQuantity, ...]:
@@ -78,6 +88,19 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
             normalized = re.sub(r"(?<![A-Za-z0-9:._-])" + re.escape(identity) + r"(?![A-Za-z0-9:_-])",
                 lambda match: " " * len(match.group()), normalized)
     normalized = _PAREN_NEG_RE.sub(r"-\1", normalized)
+    dates = {date for record in records for date in _source_dates(record)}
+    date_markers = []
+    quantities = []
+    for match in list(_WRITTEN_DATE_RE.finditer(normalized)):
+        month = match.group("month") or match.group("iso_month")
+        day = match.group("day") or match.group("iso_day")
+        date = f"{match.group('year')}-{month.zfill(2)}-{day.zfill(2)}"
+        if date not in dates:
+            if records and all(record.get("kind") == "financial_fact" for record in records):
+                quantities.append(ProseQuantity(Decimal("NaN"), Decimal(1), "INVALID", "invalid", 0, match.group()))
+            continue
+        date_markers.append((match.start(), match.end(), date))
+        normalized = normalized[:match.start()] + " " * len(match.group()) + normalized[match.end():]
     year_markers = []
     fiscal_year_spans = []
     # Unicode ``\b`` does not mark the boundary between ASCII digits and
@@ -94,11 +117,6 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
     boundaries = [match.end() for match in _BOUNDARY_RE.finditer(normalized)]
     # Dates and fiscal labels are identities, not amounts. They may be
     # omitted from amount checks only when explicitly carried by a citation.
-    dates = {str(record.get(key) or "") for record in records
-             for key in ("start_date", "end_date", "filed_at", "period_end")}
-    for date in sorted(dates, key=len, reverse=True):
-        if _DATE_RE.fullmatch(date):
-            normalized = normalized.replace(date[:10], " " * 10)
     years = {str(record.get("fiscal_year")) for record in records if record.get("fiscal_year")}
     # Keep the original text/offsets intact. The recorded spans below prevent
     # fiscal-year digits from becoming amounts without masking a genuine
@@ -119,7 +137,6 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
     for period in periods:
         if period in {"Q1", "Q2", "Q3", "Q4", "H1", "H2"}:
             normalized = re.sub(rf"(?<![A-Za-z0-9_]){period}(?![A-Za-z0-9_])", " " * len(period), normalized, flags=re.I)
-    quantities = []
     matches = list(_QUANTITY.finditer(normalized))
     number_starts = [match.start("number") for match in matches]
     # A malformed number must not become two independently matching amounts.
@@ -148,7 +165,7 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
             number = Decimal(raw.replace(",", ""))
         except InvalidOperation:
             continue
-        position = bisect_right(boundaries, match.start())
+        position = bisect_right(boundaries, match.start("number"))
         left = boundaries[position - 1] if position else 0
         right = boundaries[position] if position < len(boundaries) else len(normalized)
         local_years = [item for item in year_markers if left <= item[0] < right]
@@ -156,8 +173,14 @@ def _quantities(text: str, records: Sequence[Mapping[str, Any]], *, fiscal_year:
         following = [item for item in local_years if item[0] >= match.end("number")]
         year = (preceding[-1][2] if preceding else following[0][2] if following
                 else str(fiscal_year) if fiscal_year not in (None, "") else "")
+        # A value and its explicit reporting date must match the same source.
+        # Date words are masked in place, so locate the clause using the digits
+        # of the amount, independent of leading whitespace in the quantity.
+        local_dates = [marker for marker in date_markers if left <= marker[0] < right]
+        earlier_dates = [marker for marker in local_dates if marker[1] <= match.start("number")]
+        source_date = (earlier_dates[-1][2] if earlier_dates else local_dates[0][2] if local_dates else "")
         quantities.append(ProseQuantity(number, Decimal(_SCALES.get(scale_name, "1")),
-            currency, kind, len(raw.partition(".")[2]), match.group().strip(), year))
+            currency, kind, len(raw.partition(".")[2]), match.group().strip(), year, source_date))
     return tuple(quantities)
 
 
@@ -268,6 +291,8 @@ def numeric_prose_supported(text: str, records: Sequence[Mapping[str, Any]], *, 
             return False
         supported = False
         for record in records:
+            if quantity.source_date and quantity.source_date not in _source_dates(record):
+                continue
             if record.get("kind") == "financial_fact":
                 if quantity.fiscal_year and str(record.get("fiscal_year") or "") != quantity.fiscal_year:
                     continue

@@ -1,10 +1,14 @@
 param(
     [ValidateSet("unsigned-test", "authenticode-required")]
     [string]$SignatureMode = "unsigned-test",
-    [switch]$SkipPrivacyVerification
+    [switch]$SkipPrivacyVerification,
+    [switch]$DeferRuntimeChecks
 )
 
 $ErrorActionPreference = "Stop"
+if ($DeferRuntimeChecks -and $SignatureMode -ne "unsigned-test") {
+    throw "Deferred runtime checks are available only for unsigned test packages."
+}
 
 . (Join-Path $PSScriptRoot "common.ps1")
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -207,10 +211,12 @@ try {
         Where-Object { $_.Parent.Name -like "*.dist-info" } |
         Remove-Item -Recurse -Force
 
-    & (Join-Path $PSScriptRoot "verify-desktop-runtime.ps1") `
-        -Executable (Join-Path $portableRoot "OpenThesis.exe")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Portable runtime verification failed with exit code $LASTEXITCODE"
+    if (-not $DeferRuntimeChecks) {
+        & (Join-Path $PSScriptRoot "verify-desktop-runtime.ps1") `
+            -Executable (Join-Path $portableRoot "OpenThesis.exe")
+        if ($LASTEXITCODE -ne 0) {
+            throw "Portable runtime verification failed with exit code $LASTEXITCODE"
+        }
     }
 
     Compress-Archive -LiteralPath $portableRoot -DestinationPath $portableCandidate -CompressionLevel Optimal -Force
@@ -223,11 +229,15 @@ try {
     Move-Item -LiteralPath $portableCandidate -Destination $portableZip
     # Startup alone cannot catch a frozen PDF child that fails before ready.
     # Check the actual ZIP, cold, with no development Python/PATH assistance.
-    & $python (Join-Path $PSScriptRoot "verify-packaged-pdf.py") `
-        --archive $portableZip --version $version `
-        --output (Join-Path $sidecarStageRoot "packaged-pdf-proof")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Packaged PDF worker verification failed with exit code $LASTEXITCODE"
+    if ($DeferRuntimeChecks) {
+        Write-Output "Runtime checks pending: desktop startup and packaged PDF worker."
+    } else {
+        & $python (Join-Path $PSScriptRoot "verify-packaged-pdf.py") `
+            --archive $portableZip --version $version `
+            --output (Join-Path $sidecarStageRoot "packaged-pdf-proof")
+        if ($LASTEXITCODE -ne 0) {
+            throw "Packaged PDF worker verification failed with exit code $LASTEXITCODE"
+        }
     }
     $portableHash = Get-FileHash -Algorithm SHA256 -LiteralPath $portableZip
     Set-Content -LiteralPath $portableChecksum `
