@@ -11,7 +11,7 @@ from ..domain import ResearchArtifact, ResearchRun
 from ..growth import normalize_growth_output
 from ..providers import ProviderError
 from ..research_coverage import ResearchCoverageContract, obligation_production_plan
-from ..research_materials import route_materials, material_capabilities, usable_disclosure
+from ..research_materials import partition_evidence, material_capabilities, usable_disclosure
 from ..research_assertions import validate_with_assertions
 from ..research_content_flow import stage_flow
 from ..report_readiness import assess_report_readiness
@@ -559,16 +559,21 @@ def execute_official_model_graph(
     )
     context.source_reader_stages = base_ids
     from .reading_view import reading_manifest
-    frozen_context_json = FrozenSourceContext(context.compact_payload())
+    workflow._check_cancelled()
+    if notify and resume_target == "model-stages":
+        notify(workflow._progress_text("正在编制原始资料阅读清单"), 25)
+    frozen_context_json = FrozenSourceContext(context.compact_payload(), check_cancelled=workflow._check_cancelled)
     frozen_context = read_source_context(frozen_context_json)
-    manifest = reading_manifest(route_materials(frozen_context, ""),
-        readers=context.source_reader_roles, stages=base_ids)
+    partitions, _ = partition_evidence(frozen_context.get("evidence", []))
+    manifest = reading_manifest({"evidence_partitions": partitions},
+        readers=context.source_reader_roles, stages=base_ids, check_cancelled=workflow._check_cancelled)
     if compact:
         manifest["official_graph"] = run.research_configuration["official_graph"]
     if options:
         manifest["research_intensity"] = options["intensity"]
     workflow._save(run, "source-reading-manifest", workflow._report_text("原始材料阅读分工", "Frozen original reading assignments"), manifest,
         agent_id="host-source-compiler")
+    workflow._check_cancelled()
     aliases = {
         "growth": "growth-opportunities",
         "synthesis": "final-synthesis",

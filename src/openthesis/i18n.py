@@ -386,6 +386,10 @@ UI_EN: Final[dict[str, str]] = {
     "双模型分歧比较完成": "Two-model comparison complete",
     "研究任务正在运行…": "Research task is running…",
     "已完成确定性财务计算": "Deterministic financial calculations complete",
+    "财务快照已保存，正在读取研究材料": "Financial snapshot saved. Reading research materials.",
+    "正在编制原始资料阅读清单": "Preparing the reading list for the original disclosures.",
+    "正在停止未完成的研究任务": "Stopping unfinished research work.",
+    "任务执行中断，已保存进度。核对后可继续。": "Execution was interrupted. Review the saved progress before continuing.",
     "基础财务分析完成；配置模型后可运行完整研究": (
         "Basic financial analysis complete; configure a model for full research"
     ),
@@ -498,6 +502,10 @@ UI_EN: Final[dict[str, str]] = {
 
 
 UI_HANT_EXPLICIT: Final[dict[str, str]] = {
+    "财务快照已保存，正在读取研究材料": "財務快照已儲存，正在讀取研究材料",
+    "正在编制原始资料阅读清单": "正在編製原始資料閱讀清單",
+    "正在停止未完成的研究任务": "正在停止未完成的研究任務",
+    "任务执行中断，已保存进度。核对后可继续。": "任務執行中斷，已儲存進度。核對後可繼續。",
     "\u7814\u7a76\u516c\u53f8\uff0c\u800c\u4e0d\u662f\u9884\u6d4b\u77ed\u671f\u4ef7\u683c": "\u7814\u7a76\u516c\u53f8\uff0c\u800c\u4e0d\u662f\u9810\u6e2c\u77ed\u671f\u50f9\u683c",
     "\u957f\u671f\u516c\u53f8\u7814\u7a76\u5de5\u4f5c\u53f0": "\u9577\u671f\u516c\u53f8\u7814\u7a76\u5de5\u4f5c\u53f0",
     "\u6a21\u578b\u4e0e\u6570\u636e\u6e90": "\u6a21\u578b\u8207\u8cc7\u6599\u4f86\u6e90",

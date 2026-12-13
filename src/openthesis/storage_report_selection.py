@@ -40,15 +40,17 @@ def index_artifact(db, artifact):
                    (artifact.artifact_id, artifact.run_id, json.dumps(meta, ensure_ascii=False, separators=(",", ":"))))
 
 
-def metadata(db, run_id):
-    # Upgrade locators inside SQLite, not by inflating every historical object.
+def metadata(db, run_id, *, persist=False):
+    # Derive legacy locators inside SQLite. A task-status read can share its
+    # snapshot with a queue writer, but cannot safely promote it to a writer
+    # even for an INSERT ... SELECT which would insert zero rows.
     # Locator data confers no trust: selected bodies still pass load_payload.
     complete = """CASE WHEN json_valid(a.payload_json) THEN CASE
         WHEN json_extract(a.payload_json,'$.schema')=? THEN (
             SELECT group_concat(content,'') FROM (SELECT content FROM candidate_payload_chunks
             WHERE payload_digest=json_extract(a.payload_json,'$.payload_digest') ORDER BY ordinal))
         ELSE a.payload_json END ELSE '{}' END"""
-    db.execute("""INSERT OR REPLACE INTO report_artifact_roles SELECT artifact_id,run_id,
+    missing = db.execute("""SELECT artifact_id,run_id,
         CASE WHEN json_valid(body) THEN json_insert(json_extract(body,'$.source_artifact_id','$.base_report_artifact_id',
         '$.result.input_digest','$.publication_input_digest','$.target'),'$[#]',json((SELECT json_group_array(json_array(
         coalesce(json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.display_section_id'),
@@ -61,10 +63,15 @@ def metadata(db, run_id):
         AND (r.artifact_id IS NULL OR NOT json_valid(r.metadata_json)
         OR CASE WHEN json_valid(r.metadata_json) THEN json_array_length(r.metadata_json)<6 ELSE 1 END)
         AND a.artifact_type IN (""" + ",".join("?" for _ in INDEX_TYPES) + "))",
-        (CHUNK_SCHEMA, run_id, *sorted(INDEX_TYPES)))
-    return [dict(row) for row in db.execute("""SELECT a.rowid AS _row,a.artifact_id,a.run_id,a.artifact_type,
-        a.agent_id,a.title,a.created_at,r.metadata_json FROM artifacts a JOIN report_artifact_roles r
-        ON r.artifact_id=a.artifact_id WHERE a.run_id=? ORDER BY a.rowid""", (run_id,))]
+        (CHUNK_SCHEMA, run_id, *sorted(INDEX_TYPES))).fetchall()
+    if missing and persist:
+        db.executemany("INSERT OR REPLACE INTO report_artifact_roles VALUES(?,?,?)", missing)
+    derived = {row[0]: row[2] for row in missing}
+    rows = db.execute("""SELECT a.rowid AS _row,a.artifact_id,a.run_id,a.artifact_type,
+        a.agent_id,a.title,a.created_at,r.metadata_json FROM artifacts a LEFT JOIN report_artifact_roles r
+        ON r.artifact_id=a.artifact_id WHERE a.run_id=? ORDER BY a.rowid""", (run_id,))
+    return [dict(row, metadata_json=derived.get(row["artifact_id"], row["metadata_json"]))
+            for row in rows if row["metadata_json"] is not None or row["artifact_id"] in derived]
 
 
 def choose(rows, report_id):
@@ -115,7 +122,7 @@ def freeze_selection(db, revision_id, run_id, payload, *, report_artifact_id=Non
                        (revision_id,)).fetchone()
     if bound and bound["policy_version"] == POLICY:
         return json.loads(bound["artifact_ids_json"])
-    rows = metadata(db, run_id)
+    rows = metadata(db, run_id, persist=True)
     revision = db.execute("SELECT created_at FROM report_revisions WHERE revision_id=?", (revision_id,)).fetchone()
     if revision:
         rows = [row for row in rows if row["created_at"] <= revision["created_at"]]

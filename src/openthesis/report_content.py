@@ -380,8 +380,14 @@ def minimum_presentation(node: dict[str, Any], language: str, *, context_nodes=(
     for cell in minimum["cells"]:
         field, value = cell["field"], cell["value"]
         parts = field.split(".")
-        label = " · ".join(report_field_label(re.sub(r"\[\d+\]", "", part), locale)
-            + "".join(re.findall(r"\[\d+\]", part)) for part in parts)
+        labels = []
+        for part in parts:
+            label = report_field_label(re.sub(r"\[\d+\]", "", part), locale)
+            for index in re.findall(r"\[(\d+)\]", part):
+                position = int(index) + 1
+                label += f" {position}" if locale == EN else f"（第 {position} 項）" if locale == ZH_HANT else f"（第 {position} 项）"
+            labels.append(label)
+        label = " · ".join(labels)
         formatted = (cell["semantic_text"] if "semantic_text" in cell else
                      format_report_semantic_value(value, re.sub(r"\[\d+\]", "", parts[-1])))
         leaf = re.sub(r"\[\d+\]", "", parts[-1])
@@ -476,6 +482,8 @@ def trusted_snapshot_for_artifact(artifact: dict[str, Any], *, evidence_records:
             safe = False
         if safe:
             references[key] = {"evidence_id": key, "source_url": url,
+                **{field: reference[field] for field in ("document_id", "source_document")
+                   if isinstance(reference.get(field), str) and reference[field]},
                 "locator": str(reference.get("locator") or ""), "content_hash": str(reference.get("content_hash") or "")}
     for node in proven:
         display_section = node["section_id"]

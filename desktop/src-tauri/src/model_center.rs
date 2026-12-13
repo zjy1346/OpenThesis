@@ -576,6 +576,7 @@ impl ModelCenter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_capability_check(
         &self,
         configured_model_id: &str,
@@ -638,29 +639,6 @@ impl ModelCenter {
         }
     }
 
-    pub(crate) fn mark_connection_status(
-        &self,
-        connection_id: &str,
-        status: &str,
-        error_code: Option<&str>,
-    ) -> Result<(), String> {
-        validate_health_status(status)?;
-        if error_code.is_some_and(|value| value.len() > 64 || value.chars().any(char::is_control)) {
-            return Err("model health error code is invalid".to_string());
-        }
-        self.with_connection(|connection| {
-            let changed = connection
-                .execute(
-                    "UPDATE provider_connections SET status=?1, last_tested_at=unixepoch(), last_error_code=?2, updated_at=unixepoch() WHERE connection_id=?3",
-                    params![status, error_code, connection_id],
-                )
-                .map_err(|_| "model connection status could not be saved".to_string())?;
-            if changed == 0 {
-                return Err("model connection was not found".to_string());
-            }
-            Ok(())
-        })
-    }
     pub(crate) fn mark_connection_status_for_versions(&self, id: &str, status: &str, code: Option<&str>, version: i64, credential_version: i64) -> Result<(),String> {
         validate_health_status(status)?;
         self.with_connection(|connection| { connection.execute("UPDATE provider_connections SET status=?1,last_tested_at=unixepoch(),last_error_code=?2 WHERE connection_id=?3 AND configuration_version=?4 AND credential_version=?5",params![status,code,id,version,credential_version]).map_err(|_| "Connection status unavailable")?; Ok(()) })

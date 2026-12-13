@@ -252,7 +252,7 @@ def focus_context(context_json, stage_id, required=(), *, options=None):
         if options.get("evidence_to_report"):
             # Send a fact series or an explicit source closure. Do not repeat
             # per-metric proof records, rejected alternatives, and comparators.
-            excluded = {"money_metadata", "comparison_versions", "comparison_fact_ids", "comparison_bindings"}
+            excluded = {"money_metadata", "comparison_versions", "restated_comparisons", "comparison_fact_ids", "comparison_bindings"}
             for field in ("metrics", "interim_metrics", "latest_interim_metrics"):
                 if isinstance(scoped.get(field), (tuple, list)):
                     scoped[field] = [{key: value for key, value in row.items() if key not in excluded}

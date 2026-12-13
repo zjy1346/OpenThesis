@@ -14,6 +14,7 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any, Iterator, Sequence, TYPE_CHECKING, Callable, Mapping
 from .financial_contracts import PDF_PARSER_VERSION
+from .i18n import translate
 from .financial_xbrl_semantics import INLINE_PARSER_VERSION
 from .storage_research_publication import (
     INPUT_FIELDS, ResearchPublicationConflict, ResearchPublicationSnapshot, bind_stage_heads,
@@ -45,6 +46,23 @@ STARTUP_MIGRATION = "startup-read-models-v21-r7-local-verification-cache"
 
 class StorageSchemaError(RuntimeError):
     """Do not let an older binary silently write a newer database schema."""
+
+
+def _has_base_progress_schema(db: sqlite3.Connection) -> bool:
+    # Some v21/r7 releases predate these tables. Only inspect the catalog,
+    # never replay historical candidates or scan the ledger on a normal open.
+    required = {
+        "model_base_progress": (("run_id", 1), ("stage_id", 2), ("generation", 3), ("accepted_nodes", 0)),
+        "model_base_recovery_slots": (("run_id", 0), ("route", 0), ("request_id", 1), ("attempt_id", 2)),
+    }
+    for name, expected in required.items():
+        columns = tuple((column[1], column[5]) for column in db.execute(f"PRAGMA main.table_info({name})"))
+        if not columns:
+            return False
+        if columns != expected:
+            # Never overwrite an incompatible ledger with an empty one.
+            raise StorageSchemaError(f"STORAGE_SCHEMA_INCOMPATIBLE: {name}")
+    return True
 
 
 class StorageCorruptionError(RuntimeError):
@@ -191,6 +209,12 @@ class Storage:
             except Exception:
                 pass  # Display telemetry cannot fail a schema transaction.
 
+    @staticmethod
+    def require_model_progress_schema(db: sqlite3.Connection) -> None:
+        """Check again under the planning lock, before recording any send intent."""
+        if not _has_base_progress_schema(db):
+            raise StorageSchemaError("STORAGE_MODEL_PROGRESS_MISSING_RESTART_REQUIRED")
+
     def _prepare_schema_upgrade(self) -> Path | None:
         """Validate and online-backup an existing DB before any schema write.
 
@@ -212,7 +236,7 @@ class Storage:
                 raise StorageSchemaError("STORAGE_SCHEMA_NEWER_THAN_BINARY")
             if version == SCHEMA_VERSION:
                 marker = source.execute("SELECT value FROM metadata WHERE key='startup_migration'").fetchone()
-                if marker and marker[0] == STARTUP_MIGRATION:
+                if marker and marker[0] == STARTUP_MIGRATION and _has_base_progress_schema(source):
                     return None
             self._startup_progress("checking_integrity")
             check = source.execute("PRAGMA quick_check").fetchall()
@@ -306,6 +330,19 @@ class Storage:
                 metadata = {}
             if (metadata.get("schema_version") == str(SCHEMA_VERSION)
                     and metadata.get("startup_migration") == STARTUP_MIGRATION):
+                if not _has_base_progress_schema(db):
+                    if self.migration_backup is None:
+                        raise StorageSchemaError("STORAGE_SCHEMA_CHANGED_DURING_STARTUP")
+                    from .research_execution.call_budget import BASE_PROGRESS_SCHEMA
+                    self._startup_progress("migrating_schema")
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        for statement in BASE_PROGRESS_SCHEMA:
+                            db.execute(statement)
+                        if not _has_base_progress_schema(db):
+                            raise StorageSchemaError("STORAGE_BASE_PROGRESS_MIGRATION_FAILED")
+                    except sqlite3.Error as exc:
+                        raise StorageSchemaError("STORAGE_BASE_PROGRESS_MIGRATION_FAILED") from exc
                 # A derived-contract change invalidates reads; it is not a
                 # reason to replay schema DDL or parse every old candidate.
                 contract = json.dumps(DERIVED_PIPELINE_CONTRACT, sort_keys=True)
@@ -744,6 +781,8 @@ class Storage:
             from .research_execution.requests import SCHEMA_STATEMENTS as REQUEST_SCHEMA_STATEMENTS
             for statement in REQUEST_SCHEMA_STATEMENTS:
                 db.execute(statement)
+            if not _has_base_progress_schema(db):
+                raise StorageSchemaError("STORAGE_BASE_PROGRESS_MIGRATION_FAILED")
             from .research_execution.verification_cache import SCHEMA_STATEMENTS as LOCAL_VERIFICATION_SCHEMA
             for statement in LOCAL_VERIFICATION_SCHEMA:
                 db.execute(statement)
@@ -3496,6 +3535,8 @@ class Storage:
                 if incoming_revision < current_revision:
                     return
                 state = str(snapshot.get("state", existing["state"]))
+                if existing["state"] == "cancelling" and state == "running":
+                    return  # A concurrent progress update cannot revoke a cancellation.
                 operation_type = str(snapshot.get("operation_type") or existing["operation_type"] or "research")[:128]
                 started_at = existing["started_at"] or (now if state == "running" else None)
                 finished_at = existing["finished_at"] or (now if state in {"completed", "failed", "cancelled"} else None)
@@ -3553,14 +3594,14 @@ class Storage:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row is None:
-                raise KeyError("research job not found")
-            if row["execution_owner"] or row["state"] not in {"queued", "waiting_input", "interrupted"}:
+            if row is None or row["execution_owner"] or row["state"] not in {"queued", "waiting_input", "interrupted"}:
                 return None
             snapshot = self._research_job_snapshot(row) or {}
             revision = int(row["revision"] or 0) + 1
             snapshot.update(state="cancelled", stage="cancelled", cancel_requested=True,
-                            revision=revision, vision_approval_pending=False, blocked_reason="")
+                            revision=revision, vision_approval_pending=False, blocked_reason="",
+                            attempt_complete=True, action_required=not snapshot.get("research_complete"),
+                            message=translate("研究已取消", snapshot.get("ui_language") or "zh-CN"))
             db.execute("""UPDATE research_jobs SET state='cancelled',stage='cancelled',snapshot_json=?,
                 revision=?,finished_at=?,updated_at=?,blocked_reason='' WHERE job_id=?""",
                 (json.dumps(snapshot, ensure_ascii=False, allow_nan=False), revision, utc_now_iso(), utc_now_iso(), job_id))
@@ -3571,6 +3612,27 @@ class Storage:
                     payload.update(status=RunStatus.CANCELLED.value, completed_at=utc_now_iso())
                     db.execute("UPDATE research_runs SET payload_json=?,status=?,completed_at=? WHERE run_id=?",
                         (json.dumps(payload, ensure_ascii=False), RunStatus.CANCELLED.value, payload["completed_at"], row["run_id"]))
+            self._bump_research_jobs_revision_db(db)
+            updated = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (job_id,)).fetchone()
+            return self._public_research_job_from_row(updated)
+
+    def request_running_research_cancellation(self, job_id: str) -> dict[str, Any] | None:
+        """Latch the request on the durable active row while the worker drains."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            if row["state"] != "running":
+                return self._public_research_job_from_row(row)
+            snapshot = self._research_job_snapshot(row) or {}
+            revision = max(int(row["revision"]), int(snapshot.get("revision", 0))) + 1
+            snapshot.update(cancel_requested=True, state="cancelling", stage="cancelling", revision=revision,
+                            generation=int(snapshot.get("generation", 0)) + 1,
+                            message=translate("正在停止未完成的研究任务", snapshot.get("ui_language") or "zh-CN"))
+            db.execute("""UPDATE research_jobs SET state='cancelling', stage='cancelling',
+                snapshot_json=?, revision=?, updated_at=? WHERE job_id=?""",
+                (json.dumps(snapshot, ensure_ascii=False, allow_nan=False), revision, utc_now_iso(), job_id))
             self._bump_research_jobs_revision_db(db)
             updated = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (job_id,)).fetchone()
             return self._public_research_job_from_row(updated)
@@ -3611,6 +3673,12 @@ class Storage:
             claimed = db.execute("SELECT * FROM research_jobs WHERE job_id=?", (row["job_id"],)).fetchone()
             return self._research_job_record_from_row(claimed)
 
+    @staticmethod
+    def _mark_interrupted_execution(snapshot):
+        snapshot.update(state="interrupted", blocked_reason="EXECUTION_INTERRUPTED",
+                        attempt_complete=False, action_required=True, vision_approval_pending=False,
+                        message=translate("任务执行中断，已保存进度。核对后可继续。", snapshot.get("ui_language") or "zh-CN"))
+
     def release_research_job(self, job_id: str, owner: str) -> bool:
         now = utc_now_iso()
         with self.connect() as db:
@@ -3624,7 +3692,7 @@ class Storage:
             blocked_reason = str(row["blocked_reason"] or "")
             if state in {"running", "cancelling"}:
                 state, blocked_reason = "interrupted", "EXECUTION_INTERRUPTED"
-                snapshot.update({"state": state, "blocked_reason": blocked_reason})
+                self._mark_interrupted_execution(snapshot)
             snapshot["revision"] = revision
             db.execute(
                 """UPDATE research_jobs SET state=?,snapshot_json=?,revision=?,execution_owner='',
@@ -3683,14 +3751,17 @@ class Storage:
             return record
 
     def recover_research_jobs(self, live_owners: set[str] | None = None, *,
-                              owner_is_live: Callable[[str], bool] | None = None) -> dict[str, Any]:
+                              owner_is_live: Callable[[str], bool] | None = None,
+                              stopped_owner: str | None = None) -> dict[str, Any]:
         live_owners = {str(owner) for owner in live_owners or () if str(owner)}
         now = utc_now_iso()
         interrupted_ids: list[str] = []
         released_ids: list[str] = []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("SELECT * FROM research_jobs ORDER BY queue_sequence,created_at,job_id").fetchall()
+            rows = (db.execute("SELECT * FROM research_jobs WHERE execution_owner=? AND execution_owner<>''",
+                               (stopped_owner,)).fetchall() if stopped_owner is not None else
+                    db.execute("SELECT * FROM research_jobs ORDER BY queue_sequence,created_at,job_id").fetchall())
             for row in rows:
                 owner = str(row["execution_owner"] or "")
                 state = str(row["state"])
@@ -3709,6 +3780,7 @@ class Storage:
                     next_state, blocked_reason = "interrupted", "LEGACY_REQUEST_UNAVAILABLE"
                 elif state in {"running", "cancelling"}:
                     next_state, blocked_reason = "interrupted", "EXECUTION_INTERRUPTED"
+                    self._mark_interrupted_execution(snapshot)
                     # The owner is gone. A body already committed to the
                     # received ledger can be revalidated now, independently
                     # of the remote uncertainty window for unreceived wires.
@@ -3747,11 +3819,11 @@ class Storage:
                 "SELECT value FROM settings WHERE key='research_queue_paused'"
             ).fetchone()
             paused = bool(current_setting and str(current_setting["value"]).casefold() == "true")
-            if pending and not remaining_live_owner and not paused:
+            if stopped_owner is None and pending and not remaining_live_owner and not paused:
                 db.execute("UPDATE settings SET value='true' WHERE key='research_queue_paused'")
                 self._bump_research_jobs_revision_db(db)
                 paused = True
-            elif paused and not pending and not remaining_live_owner:
+            elif stopped_owner is None and paused and not pending and not remaining_live_owner:
                 # Previous versions persisted a shutdown pause even on an empty
                 # desktop. Only an explicit pause has a reason to survive here.
                 reason = db.execute("SELECT value FROM settings WHERE key='research_queue_pause_reason'").fetchone()

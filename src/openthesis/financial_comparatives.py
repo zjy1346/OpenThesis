@@ -10,7 +10,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
+import math
 from typing import Any
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,8 +146,69 @@ def comparison_binding(current: Any, records: Any, *, relation: str = "year_over
     chosen = max(same_file or candidates, key=lambda item:
         (str(_get(item, "filed_at") or ""), str(_get(item, "fact_id") or "")))
     if any(not comparative_amounts_agree(chosen, item) for item in candidates):
+        if same_file and isinstance(current, dict) and current.get("restatement"):
+            from .financial_sources.restatement import reconciles
+            if reconciles(current, chosen, candidates, _printed_amount):
+                return result("available", "common_control_restatement", candidates, chosen)
         return result("conflict", "unresolved_restatement", candidates)
     return result("available", "", candidates, chosen)
+
+
+def capital_expenditure_context(current: dict, records: list[dict]) -> dict[str, dict]:
+    """Locate distinct printed versions without turning either into a comparable base.
+
+    An earlier filing may also live in the compiler's comparator lane. Establish
+    its role from document identity and filing dates, never from that lane.
+    """
+    def located(row):
+        value, page = row.get("value"), row.get("source_page")
+        try:
+            url = urlsplit(str(row.get("source_url") or ""))
+            return (row.get("concept") == "capital_expenditure"
+                    and row.get("validation_status") == "VERIFIED"
+                    and row.get("usage_status") in ("canonical_research", "comparator")
+                    and row.get("scope") == "consolidated" and not row.get("dimensions")
+                    and row.get("consolidated_scope", "consolidated") == "consolidated"
+                    and row.get("statement", "cash_flow") == "cash_flow"
+                    and row.get("company_cik") and row.get("currency") == row.get("unit")
+                    and row.get("currency") and row.get("accession_number") and row.get("fact_id")
+                    and type(page) is int and page > 0 and type(value) in (int, float) and math.isfinite(value)
+                    and url.scheme in ("https", "http") and url.hostname and not url.username)
+        except (ValueError, OverflowError):
+            return False
+
+    if (not located(current) or current["usage_status"] != "canonical_research"
+            or current.get("fiscal_period") not in ("Q1", "H1", "Q2", "Q3", "9M", "Q4")):
+        return {}
+    binding = comparison_binding(current, records)
+    if binding.status != "conflict" or len(binding.candidate_fact_ids) != 2:
+        return {}
+    ids = {binding.current_fact_id, *binding.candidate_fact_ids}
+    rows = [row for row in records if row.get("fact_id") in ids]
+    if (len(ids) != 3 or len(rows) != 3 or not all(located(row) for row in rows)
+            or {row["fact_id"] for row in rows} != ids or current not in rows):
+        return {}
+    same, earlier = [], []
+    for row in rows:
+        if row["fact_id"] == binding.current_fact_id:
+            continue
+        if row["accession_number"] == current["accession_number"]:
+            if row["source_url"] == current["source_url"]:
+                same.append(row)
+        elif (row["source_url"] != current["source_url"]
+              and binding.prior_end <= _date(row, "filed_at") < binding.current_end):
+            earlier.append(row)
+    if len(same) != 1 or len(earlier) != 1:
+        return {}
+    result = {"same_filing_comparator": same[0], "independent_historical": earlier[0]}
+    annual = [row for row in records if row.get("fiscal_period") == "FY" and located(row)
+              and row["usage_status"] == "canonical_research" and _comparison_identity(row) == _comparison_identity(current)
+              and _start(row) and _date(row, "end_date") and _start(row) <= binding.prior_start
+              and binding.prior_end <= _date(row, "end_date") < binding.current_start
+              and _duration_shape_valid(_start(row), _date(row, "end_date"), "FY")]
+    if len(annual) == 1 and annual[0]["fact_id"] not in ids:
+        result["annual_context"] = annual[0]
+    return result
 
 
 def build_comparison_bindings(facts: Any) -> tuple[ComparisonBinding, ...]:

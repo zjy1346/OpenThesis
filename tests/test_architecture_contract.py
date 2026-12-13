@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -26,7 +27,17 @@ class ArchitectureContractTests(unittest.TestCase):
         return sorted(
             path for path in frontend_root.rglob("*")
             if path.is_file() and path.suffix in {".ts", ".tsx"}
+            and not path.name.endswith((".test.ts", ".test.tsx"))
+            and path != frontend_root / "test" / "setup.ts"
         )
+
+    def test_workbench_cannot_import_test_doubles(self) -> None:
+        module_path = re.compile(r"""(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["']([^"']+)["']""")
+        for path in self._frontend_sources():
+            for module in module_path.findall(path.read_text(encoding="utf-8")):
+                self.assertNotRegex(module, r"\.test(?:\.[jt]sx?)?$", str(path))
+                self.assertNotIn(module, ("vitest", "vitest/mocks"), str(path))
+                self.assertNotRegex(module, r"(?:^|/)test/setup(?:\.[jt]sx?)?$", str(path))
 
     def test_python_research_core_does_not_import_desktop_ui(self) -> None:
         forbidden_roots = {"tkinter", "tkinterweb", "openthesis.app"}
@@ -54,7 +65,7 @@ class ArchitectureContractTests(unittest.TestCase):
             path.read_text(encoding="utf-8") for path in self._frontend_sources()
         )
         for forbidden in (
-            "node:child_process", "std::process", "C:\\\\", "D:\\\\",
+            "node:child_process", "node:fs", "std::process", "C:\\\\", "D:\\\\",
             "OPENTHESIS_SIDECAR_PATH",
         ):
             self.assertNotIn(forbidden, source)
@@ -75,7 +86,7 @@ class ArchitectureContractTests(unittest.TestCase):
     def test_tauri_transport_imports_are_local_to_the_desktop_adapter(self) -> None:
         violations = []
         for path in self._frontend_sources():
-            if path.name == "backend.ts":
+            if path == PROJECT_ROOT / "desktop" / "src" / "backend.ts":
                 continue
             if "@tauri-apps/" in path.read_text(encoding="utf-8"):
                 violations.append(str(path.relative_to(PROJECT_ROOT)))
@@ -89,7 +100,7 @@ class ArchitectureContractTests(unittest.TestCase):
         for module in (
             "features/about/AboutView", "features/report/ReportWorkspace",
             "features/research/NewResearchView", "features/settings/SettingsView",
-            "features/thesis/ThesisView", "app/useWorkbenchSession",
+            "features/thesis/ThesisView", "app/useWorkbenchSession", "app/useTaskWindow",
         ):
             self.assertIn(module, app_source)
 
@@ -319,19 +330,30 @@ class ArchitectureContractTests(unittest.TestCase):
         service_source = (ROOT / "src/openthesis/service.py").read_text(encoding="utf-8")
         self.assertNotIn("build_financial_profile(", service_source)
         tree = ast.parse(service_source)
-        public_retries = {
-            node.name: ast.unparse(node)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef)
-            and node.name in {
-                "retry_research_model_stages",
-                "retry_research_growth",
-                "retry_research_synthesis",
-            }
-        }
-        self.assertEqual(len(public_retries), 3)
-        for source in public_retries.values():
-            self.assertIn("_execute_recovery_plan", source)
+        service = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AppService")
+        methods = {node.name: node for node in service.body if isinstance(node, ast.FunctionDef)}
+
+        def calls(method, name):
+            return [node for node in ast.walk(methods[method]) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute) and node.func.attr == name]
+
+        for method, target in (("retry_research_model_stages", "model-stages"),
+                               ("retry_research_growth", "growth"),
+                               ("retry_research_synthesis", "synthesis"),
+                               ("retry_research_stage", None)):
+            queued, = calls(method, "_queue_operation")
+            self.assertEqual(ast.literal_eval(queued.args[1]), "model_recovery")
+            fields = {ast.literal_eval(k): v for k, v in zip(queued.args[2].keys, queued.args[2].values)}
+            self.assertEqual(ast.unparse(fields["target"]), repr(target) if target else "target")
+            self.assertFalse(calls(method, "_execute_recovery_plan"))
+            self.assertFalse(calls(method, "_retry_research_model_stages_once"))
+        self.assertEqual(len(calls("_execute_queued_task", "_execute_queued_recovery")), 1)
+        plan, = calls("_execute_queued_recovery", "_execute_recovery_plan")
+        options = {kw.arg: kw.value for kw in plan.keywords}
+        self.assertEqual(ast.unparse(options["target"]), "target")
+        self.assertIn("plan_hash", options)
+        self.assertIn("confirm_new_attempt", options)
+        self.assertIn("_retry_research_model_stages_once", ast.unparse(options["operation"]))
 
     def test_growth_stage_has_no_implicit_model_repair_call(self) -> None:
         source = (ROOT / "src/openthesis/research.py").read_text(encoding="utf-8")

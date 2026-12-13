@@ -814,6 +814,45 @@ describe("report-first workbench", () => {
     expect(finishWindowClose).toHaveBeenCalledExactlyOnceWith("minimize");
   });
 
+  it("keeps the window open when the task list cannot be read and clears a previous close error", async () => {
+    let close!: () => void;
+    vi.mocked(listenForWindowClose).mockImplementation(async (callback) => {
+      close = callback;
+      return () => {};
+    });
+    render(<App />);
+    await screen.findByTitle("Research tasks");
+    vi.mocked(listResearchTasks).mockImplementation(async (options) => {
+      if (options?.limit === 1) throw new Error("queue unavailable");
+      return taskPage([]);
+    });
+    await act(async () => close());
+    const dialog = await screen.findByRole("dialog", { name: "Keep research running?" });
+    expect(finishWindowClose).not.toHaveBeenCalled();
+    vi.mocked(finishWindowClose).mockRejectedValueOnce(new Error("busy"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Minimize and continue" }));
+    await within(dialog).findByText("Could not minimize this window.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back to app" }));
+    await act(async () => close());
+    expect(screen.queryByText("Could not minimize this window.")).not.toBeInTheDocument();
+    expect(finishWindowClose).toHaveBeenCalledExactlyOnceWith("minimize");
+  });
+
+  it("coalesces overlapping close events while checking the queue and removes its listener", async () => {
+    let close!: () => void;
+    const unlisten = vi.fn();
+    vi.mocked(listenForWindowClose).mockImplementation(async (callback) => {
+      close = callback;
+      return unlisten;
+    });
+    const app = render(<App />);
+    await screen.findByTitle("Research tasks");
+    await act(async () => { close(); close(); });
+    await waitFor(() => expect(finishWindowClose).toHaveBeenCalledExactlyOnceWith("exit"));
+    app.unmount();
+    await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
+  });
+
   it("imports a declarative research pack without native path access", async () => {
     vi.mocked(installResearchPack).mockResolvedValue({
       pack_id: "custom.pack",

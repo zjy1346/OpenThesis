@@ -1,12 +1,13 @@
 """Coverage checkpoints must be reused only for the model source that made them."""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import replace
 
 import pytest
 
 from openthesis.research import SynthesisContextLimitError
-from openthesis.research_coverage import OBLIGATIONS
 from test_synthesis_capacity_preflight import (
     RecordingCoverageProvider,
     _coverage_checkpoints,
@@ -36,6 +37,34 @@ def _capacity_failure(workflow, context, prior, run):
     }]
     assert error.required_bytes > _MAX_INPUT_BYTES
     return error
+
+
+def _assert_partition_checkpoint_proof(requests, checkpoints):
+    """Bind each capacity-bounded source slice to one durable checkpoint."""
+    assert requests
+    assert len(checkpoints) == len(requests)
+    partitions = [item["payload"]["partition"] for item in requests]
+    expected_count = len(requests)
+    assert [item["index"] for item in partitions] == list(range(1, expected_count + 1))
+    assert {item["total"] for item in partitions} == {expected_count}
+
+    request_digests = {}
+    for request, partition in zip(requests, partitions, strict=True):
+        packet = request["payload"]["material"]
+        encoded = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        packet_sha256 = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        assert partition["sha256"] == packet_sha256
+        request_digests[packet_sha256] = partition
+
+    checkpoint_by_digest = {item["content"]["partition_sha256"]: item for item in checkpoints}
+    assert set(checkpoint_by_digest) == set(request_digests)
+    request_hashes = {item["content"].get("coverage_request_sha256") for item in checkpoints}
+    assert len(request_hashes) == 1 and next(iter(request_hashes))
+    for packet_sha256, partition in request_digests.items():
+        checkpoint = checkpoint_by_digest[packet_sha256]
+        capsule = checkpoint["content"]["capsule"]
+        assert capsule["sha256"] == packet_sha256
+        assert capsule["partition_id"] == f"{partition['index']}/{partition['total']}"
 
 
 @pytest.mark.parametrize(
@@ -125,12 +154,13 @@ def test_coverage_checkpoints_bind_the_exact_synthesis_prompt(tmp_path, monkeypa
 
     first_error = _capacity_failure(workflow, context, prior, run)
     first_requests = list(provider.requests)
-    assert len(first_requests) == len(OBLIGATIONS)
+    assert first_requests
     first_partition_ids = [
         item["payload"]["partition"]["sha256"] for item in first_requests
     ]
     original_checkpoints = _coverage_checkpoints(storage, run)
-    assert len(original_checkpoints) == len(OBLIGATIONS)
+    _assert_partition_checkpoint_proof(first_requests, original_checkpoints)
+    assert sorted(item["content"]["partition_sha256"] for item in original_checkpoints) == sorted(first_partition_ids)
     original_ids = {item["artifact_id"] for item in original_checkpoints}
     original_hashes = {
         item["content"]["coverage_request_sha256"] for item in original_checkpoints
@@ -196,10 +226,11 @@ def test_legacy_coverage_checkpoints_without_request_proof_are_recomputed(tmp_pa
     )
     _capacity_failure(donor_workflow, donor_context, donor_prior, donor_run)
     donor_checkpoints = _coverage_checkpoints(donor_storage, donor_run)
-    assert len(donor_checkpoints) == len(OBLIGATIONS)
     donor_partition_ids = [
         item["payload"]["partition"]["sha256"] for item in donor_provider.requests
     ]
+    assert donor_partition_ids
+    _assert_partition_checkpoint_proof(donor_provider.requests, donor_checkpoints)
     donor_snapshots = {
         item["artifact_id"]: {
             "content": item["content"],
@@ -243,7 +274,7 @@ def test_legacy_coverage_checkpoints_without_request_proof_are_recomputed(tmp_pa
     }
 
     _capacity_failure(receiver_workflow, receiver_context, receiver_prior, receiver_run)
-    assert len(receiver_provider.requests) == len(OBLIGATIONS)
+    assert len(receiver_provider.requests) == len(donor_partition_ids)
     assert [
         item["payload"]["partition"]["sha256"] for item in receiver_provider.requests
     ] == donor_partition_ids
@@ -260,7 +291,7 @@ def test_legacy_coverage_checkpoints_without_request_proof_are_recomputed(tmp_pa
     new_checkpoints = [
         item for item in receiver_checkpoints if item["artifact_id"] not in imported_ids
     ]
-    assert len(new_checkpoints) == len(OBLIGATIONS)
+    _assert_partition_checkpoint_proof(receiver_provider.requests, new_checkpoints)
     assert all(item["content"].get("coverage_request_sha256") for item in new_checkpoints)
 
     donor_after = _coverage_checkpoints(donor_storage, donor_run)

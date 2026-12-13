@@ -17,6 +17,7 @@ from openthesis.research_execution.model import (
     ModelStageRequest,
     SynthesisContextLimitError,
 )
+from openthesis.research_execution.received_candidates import SCHEMA as RECEIVED_CANDIDATE_SCHEMA
 from openthesis.resilience.contracts import RecoveryLimits, digest
 from test_model_request_journal import _journal, _registry, _store
 from test_model_stage_executor import ImmediateScheduler
@@ -38,7 +39,8 @@ def _bad(kind: str, **extra):
 
 def _prepare(store, *, journal=None, request=None):
     journal = journal or _journal(store)
-    request = request or ModelStageRequest("analysis", _SYSTEM, _USER)
+    request = request or ModelStageRequest("analysis", _SYSTEM, _USER,
+                                           protocol_repair_scope="single-item")
     generation = journal.prepare(_registry(("analysis", ())), "frozen-material")["analysis"]
     return journal, request, generation
 
@@ -65,6 +67,21 @@ def _action_row(store):
         return db.execute("SELECT * FROM recovery_actions ORDER BY started_at DESC LIMIT 1").fetchone()
 
 
+def _logical_candidate(value):
+    if isinstance(value, dict) and value.get("schema") == RECEIVED_CANDIDATE_SCHEMA:
+        value = value.get("body")
+    if isinstance(value, dict):
+        return {key: nested for key, nested in value.items()
+                if key not in {"_response_meta", "_response_receipt", "_response_diagnostics"}}
+    return value
+
+
+def _assert_saved_candidate(store, request, expected):
+    encoded = json.loads(request["candidate_json"])
+    assert request["candidate_digest"] == digest(encoded)
+    assert _logical_candidate(_journal(store)._read_candidate(request)) == expected
+
+
 def test_invalid_json_repair_preserves_original_prompt_and_bad_result(tmp_path):
     store = _store(tmp_path)
     original = _bad("invalid_json")
@@ -86,7 +103,7 @@ def test_invalid_json_repair_preserves_original_prompt_and_bad_result(tmp_path):
     assert action is not None
     payload = json.loads(action["result_json"])["candidate"]
     assert payload["original_result"] == original
-    assert payload["result"] == repaired
+    assert _logical_candidate(payload["result"]) == repaired
     assert request["state"] == "candidate"
 
 
@@ -119,11 +136,10 @@ def test_second_invalid_output_is_not_repaired_again_and_both_versions_are_audit
     assert action is not None
     payload = json.loads(action["result_json"])["candidate"]
     assert payload["original_result"] == first_bad
-    assert payload["result"] == second_bad
+    assert _logical_candidate(payload["result"]) == second_bad
     request = _request_row(store)
     assert request["state"] == "candidate"
-    assert json.loads(request["candidate_json"]) == first_bad
-    assert request["candidate_digest"] == digest(first_bad)
+    _assert_saved_candidate(store, request, first_bad)
 
 
 def test_unknown_repair_timeout_is_not_blindly_retried_after_reconstruction(tmp_path):
@@ -151,8 +167,7 @@ def test_zero_repair_calls_preserves_bad_response_without_compensation(tmp_path)
     assert len(provider.wires) == 1
     request = _request_row(store)
     assert request["state"] == "candidate"
-    assert json.loads(request["candidate_json"]) == original
-    assert request["candidate_digest"] == digest(original)
+    _assert_saved_candidate(store, request, original)
 
 
 @pytest.mark.parametrize("bad", [
@@ -186,7 +201,7 @@ def test_non_boolean_structured_output_flag_in_repair_response_never_promotes(tm
     assert len(provider.wires) == 2
     request = _request_row(store)
     assert request["state"] == "candidate"
-    assert json.loads(request["candidate_json"]) == original
+    assert _logical_candidate(_journal(store)._read_candidate(request)) == original
 
 
 def test_cancel_during_repair_keeps_paid_candidate_pending_without_promotion(tmp_path):
@@ -211,11 +226,10 @@ def test_cancel_during_repair_keeps_paid_candidate_pending_without_promotion(tmp
     assert action is not None and action["result_json"] is not None
     payload = json.loads(action["result_json"])["candidate"]
     assert payload["original_result"] == original
-    assert payload["result"] == paid
+    assert _logical_candidate(payload["result"]) == paid
     request = _request_row(store)
     assert request["state"] == "candidate"
-    assert json.loads(request["candidate_json"]) == original
-    assert request["candidate_digest"] == digest(original)
+    _assert_saved_candidate(store, request, original)
 
 
 def test_generation_replacement_during_repair_keeps_paid_candidate_unpromoted(tmp_path):
@@ -240,19 +254,22 @@ def test_generation_replacement_during_repair_keeps_paid_candidate_unpromoted(tm
     assert action is not None and action["result_json"] is not None
     payload = json.loads(action["result_json"])["candidate"]
     assert payload["original_result"] == original
-    assert payload["result"] == stale
+    assert _logical_candidate(payload["result"]) == stale
     request = _request_row(store)
     assert request["state"] == "candidate"
-    assert json.loads(request["candidate_json"]) == original
-    assert request["candidate_digest"] == digest(original)
+    _assert_saved_candidate(store, request, original)
 
 
 def test_repair_context_budget_fails_closed_without_truncating_original_material(tmp_path):
     store = _store(tmp_path)
-    base_request = ModelStageRequest("analysis", _SYSTEM, _USER)
-    request = ModelStageRequest("analysis", _SYSTEM, _USER,
-                               max_input_bytes=base_request.input_bytes + 1)
     provider = OfflineWire([_bad("invalid_json"), {"structured_output_valid": True}])
+    initial_context = provider.for_model_events({"protocol": "model-events-v1",
+        "request_id": "request:" + "0" * 64, "run_id": "journal-run", "stage_id": "analysis",
+        "generation": 1, "attempt_id": "0" * 32})
+    base_bytes = initial_context.measure_text_request_body(_SYSTEM, _USER)
+    request = ModelStageRequest("analysis", _SYSTEM, _USER,
+                               max_input_bytes=base_bytes + 1,
+                               protocol_repair_scope="single-item")
 
     result = _execute(store, provider, request=request)
     assert result["_output_repair"] == {
@@ -262,5 +279,4 @@ def test_repair_context_budget_fails_closed_without_truncating_original_material
     assert provider.wires[0]["user_prompt"] == _USER
     request_row = _request_row(store)
     assert request_row["state"] == "candidate"
-    assert json.loads(request_row["candidate_json"]) == _bad("invalid_json")
-    assert request_row["candidate_digest"] == digest(_bad("invalid_json"))
+    _assert_saved_candidate(store, request_row, _bad("invalid_json"))

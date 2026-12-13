@@ -9,6 +9,7 @@ durable RecoveryCoordinator owns their retries and incident budget.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import threading
@@ -152,6 +153,34 @@ def provider_declares_context_capability(provider: Any) -> bool:
                ("context_window_tokens", "max_input_tokens", "max_input_bytes"))
 
 
+def is_single_section_delivery(user_prompt: str, expected_sections: list[str] | None = None) -> bool:
+    """Recognize the host-authored prompt for exactly one missing report section."""
+    try:
+        payload = json.loads(user_prompt)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("output_schema") not in (None, "research-report-section-v1"):
+        return False
+    delivery = payload.get("sectional_delivery")
+    if not isinstance(delivery, dict) or delivery.get("schema") != "research-section-delivery-v3":
+        return False
+    sections = delivery.get("sections")
+    if (not isinstance(sections, list) or len(sections) != 1
+            or not isinstance(sections[0], str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{1,79}", sections[0])):
+        return False
+    if payload.get("target_fields") != sections:
+        return False
+    if expected_sections is not None and sections != expected_sections:
+        return False
+    all_sections = delivery.get("all_sections")
+    return (all_sections is None or isinstance(all_sections, list)
+            and all(isinstance(item, str) for item in all_sections)
+            and sections[0] in all_sections)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelStageRequest:
     stage_id: str
@@ -165,10 +194,16 @@ class ModelStageRequest:
     max_output_tokens: int | None = None
     reference_bindings: tuple[tuple[str, str], ...] = ()
     input_limit_kind: str = "explicit_bytes"
+    # Whole-response protocol compensation is opt-in because replaying the
+    # original task is safe only for a caller-declared single-item request.
+    # This is host policy, not wire input identity.
+    protocol_repair_scope: str = "none"
 
     def __post_init__(self) -> None:
         if (self.input_limit_kind not in {"explicit_bytes", "planning_estimate"}
                 or self.purpose not in {"generation", "semantic_verification", "material_coverage", "section_delivery"}
+                or not isinstance(self.protocol_repair_scope, str)
+                or self.protocol_repair_scope not in {"none", "single-item"}
                 or not isinstance(self.stage_id, str) or not self.stage_id.strip()
                 or not isinstance(self.system_prompt, str)
                 or not isinstance(self.user_prompt, str)
@@ -178,6 +213,13 @@ class ModelStageRequest:
                 or (self.output_contract is not None and not isinstance(self.output_contract, ModelOutputContract))
                 or (self.claim_repair_contract is not None and not isinstance(self.claim_repair_contract, ClaimRepairContract))):
             raise ValueError("MODEL_STAGE_REQUEST_INVALID")
+        if self.protocol_repair_scope == "single-item":
+            has_repair_contract = (self.output_contract is not None or self.claim_repair_contract is not None)
+            is_legacy_single_item = self.purpose == "generation" and not has_repair_contract
+            single_section_delivery = (self.purpose == "section_delivery" and not has_repair_contract
+                                        and is_single_section_delivery(self.user_prompt))
+            if not (is_legacy_single_item or single_section_delivery):
+                raise ValueError("MODEL_PROTOCOL_REPAIR_SCOPE_INVALID")
         if (not isinstance(self.reference_bindings, tuple)
                 or any(not isinstance(pair, tuple) or len(pair) != 2
                        or not isinstance(pair[0], str) or not re.fullmatch(r"@[EF]\d+", pair[0])
@@ -434,12 +476,30 @@ class ModelStageExecutor:
                         if (self.request_journal is not None and not single_attempt and request.json_mode
                                 and callable(getattr(self.provider, "generate_once", None))
                                 and not _incomplete_output(candidate)
+                                and not (isinstance(candidate, dict)
+                                         and isinstance(candidate.get("_output_repair"), dict))
                                 and repairable_output(candidate)):
-                            # Local JSON recovery has already retained closed
-                            # values. Without a safe target boundary, protocol
-                            # damage cannot justify regenerating all research.
-                            candidate = {**candidate, "_output_repair": {
-                                "state": "pending", "code": "MODEL_OUTPUT_NO_SAFE_CONTINUATION"}}
+                            if request.protocol_repair_scope == "single-item":
+                                try:
+                                    repair_prompt = output_repair_prompt(request.user_prompt)
+                                    if exceeds_input(repair_prompt):
+                                        raise ProviderError("Complete protocol repair needs a larger model context",
+                                                            code="MODEL_OUTPUT_REPAIR_CONTEXT_REQUIRED")
+                                    candidate = self.request_journal.recover_output(request,
+                                        lambda: scheduled_call(request.json_mode, output_repair=True), request_scope)
+                                except Exception as recovery_error:
+                                    code = ("MODEL_OUTPUT_REPAIR_CONTEXT_REQUIRED"
+                                            if isinstance(recovery_error, SynthesisContextLimitError)
+                                            else _repair_failure_code(recovery_error))
+                                    candidate = {**candidate, "_output_repair": {
+                                        "state": "pending", "code": code}}
+                            else:
+                                # A whole-response retry is safe only when the
+                                # request owner explicitly marks it as one
+                                # standalone task. Stage, coverage, and report
+                                # requests keep the received candidate pending.
+                                candidate = {**candidate, "_output_repair": {
+                                    "state": "pending", "code": "MODEL_OUTPUT_NO_SAFE_CONTINUATION"}}
                         fields = ()
                         try:
                             fields = repairable_fields(candidate, request.output_contract)

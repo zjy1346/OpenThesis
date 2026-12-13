@@ -6,6 +6,7 @@ process liveness, and never interprets prompts, facts, or provider retries.
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sqlite3
 import threading
@@ -106,10 +107,29 @@ class ResearchTaskDispatcher:
         with self._lock:
             if self._stop.is_set():
                 return
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._dispatch, name="openthesis-research-queue", daemon=True)
-                self._thread.start()
+            self._recover_stopped_worker()
+            self._start_worker()
             self._wake.set()
+
+    def _start_worker(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._dispatch, name="openthesis-research-queue", daemon=True)
+            self._thread.start()
+
+    def _recover_stopped_worker(self) -> bool:
+        # Called under the dispatcher lock. A normal idle exit clears _thread
+        # before it returns. A dead thread with a handle may have left a claim
+        # behind even though this sidecar's PID and birth time are still live.
+        if self._thread is None or self._thread.is_alive():
+            return False
+        self.write_checkpoint(lambda: self.storage.recover_research_jobs(stopped_owner=self.owner))
+        self._thread = None
+        return True
+
+    def reconcile(self) -> None:
+        with self._lock:
+            if not self._stop.is_set() and self._recover_stopped_worker():
+                self._start_worker()
 
     def reopen_after_shutdown(self) -> None:
         """Explicitly re-enable dispatch after a prior shutdown has drained."""
@@ -119,7 +139,7 @@ class ResearchTaskDispatcher:
             thread = self._thread
             if thread is not None and thread.is_alive():
                 raise ValueError("RESEARCH_TASKS_STILL_STOPPING")
-            self._thread = None
+            self._recover_stopped_worker()
             self._wake.clear()
             self._stop.clear()
 
@@ -145,6 +165,14 @@ class ResearchTaskDispatcher:
                 delay = min(delay * 2, 0.5)
 
     def _dispatch(self) -> None:
+        try:
+            self._run_queue()
+        except sqlite3.Error as error:
+            # Status reads and the next wake reconcile this thread's exact owner.
+            logging.getLogger(__name__).error("research_queue_database_error: %s",
+                                              getattr(error, "sqlite_errorname", "SQLITE_ERROR"))
+
+    def _run_queue(self) -> None:
         while not self._stop.is_set():
             self._wake.clear()
             try:

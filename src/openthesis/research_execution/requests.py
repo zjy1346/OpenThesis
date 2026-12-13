@@ -117,6 +117,8 @@ class ModelRequestJournal:
         generations = {}
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if (getattr(self, "research_options", None) or {}).get("question_packets"):
+                self.store.require_model_progress_schema(db)
             from .call_budget import prepare_plan
             prepare_plan(db, self.run_id, [spec.stage_id for spec in registry.stages], planned_input_tokens,
                          request_plan=planned_requests, envelope=self.run_envelope,

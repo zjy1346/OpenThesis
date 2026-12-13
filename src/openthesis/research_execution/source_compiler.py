@@ -23,15 +23,20 @@ class FrozenSourceContext(str):
     before building a wire; a local locator never becomes a model citation.
     """
 
-    def __new__(cls, snapshot, *, encoded=None):
+    def __new__(cls, snapshot, *, encoded=None, check_cancelled=None):
         from ..research_source_context import _repair_catalog_item
         observations = snapshot.get("repair_observations", ())
         index = None
         if encoded is None:
             if isinstance(observations, list) and observations and all(isinstance(row, dict) for row in observations):
-                index = [{**_repair_catalog_item(row), "repair_record_sha256": hashlib.sha256(json.dumps(
-                    row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()}
-                    for row in observations]
+                index = []
+                for position, row in enumerate(observations):
+                    if check_cancelled is not None and position % 64 == 0:
+                        check_cancelled()
+                    body = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    index.append({**_repair_catalog_item(row), "repair_record_sha256": hashlib.sha256(body.encode()).hexdigest()})
+            if check_cancelled is not None:
+                check_cancelled()
             encoded = json.dumps(snapshot if index is None else {**snapshot, "repair_observations": index},
                 ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         value = super().__new__(cls, encoded)

@@ -1293,6 +1293,17 @@ _SYNTHESIS_OUTPUT_CONTRACT = ModelOutputContract("research-report-shape-v1", tup
 ))
 
 
+def _single_section_repair(prior, user_prompt):
+    """The host work order and the actual outgoing prompt must name the same one target."""
+    from .research_execution.model import is_single_section_delivery
+
+    delivery = prior.get("sectional_delivery")
+    return (prior.get("downstream_question") == "final-synthesis" and isinstance(delivery, dict)
+            and delivery.get("schema") == "research-section-delivery-v3"
+            and isinstance(delivery.get("sections"), list)
+            and is_single_section_delivery(user_prompt, expected_sections=delivery["sections"]))
+
+
 def _agent_output_contract(role: str, output_schema: str | None) -> ModelOutputContract | None:
     # Known final-report roles may use the generic registered OT artifact URI.
     # Diagnostic/custom schemas are not silently replaced by the report schema.
@@ -3489,6 +3500,7 @@ class ResearchWorkflow:
                 },
                 agent_id="calculation-engine",
             )
+            self._check_cancelled()
             if valuation is not None:
                 self._save(
                     run,
@@ -3528,23 +3540,7 @@ class ResearchWorkflow:
             if self.pack.pack_id != "official.long-term-fundamentals":
                 return self._run_declarative_ot_workflow(run, context, evidence, notify, publication)
 
-            base_total = 2 if is_compact_official_run(run) else sum(not spec.depends_on for spec in self.stage_registry.stages)
-            notify(
-                (
-                    f"Running base agents in parallel (0/{base_total})"
-                    if self.ui_language == EN and self.parallel_agents
-                    else f"Running base agents sequentially (0/{base_total})"
-                    if self.ui_language == EN
-                    else f"正在並行執行基礎 Agent（0/{base_total}）"
-                    if self.ui_language == ZH_HANT and self.parallel_agents
-                    else f"正在依序執行基礎 Agent（0/{base_total}）"
-                    if self.ui_language == ZH_HANT
-                    else f"正在并行运行基础 Agent（0/{base_total}）"
-                    if self.parallel_agents
-                    else f"正在按顺序运行基础 Agent（0/{base_total}）"
-                ),
-                25,
-            )
+            notify(self._progress_text("财务快照已保存，正在读取研究材料"), 20)
             graph_artifacts = (
                 resume_artifacts
                 if resume_artifacts is not None
@@ -3775,6 +3771,10 @@ class ResearchWorkflow:
             contract = ModelOutputContract(version,
                 tuple(OutputField(name) for name in owners), cutoff_continuation=True,
                 field_owners=tuple(owners.items()), continue_missing=continue_missing)
+        single_section = (role == "research-synthesizer" and output_schema == "research-report-section-v1"
+                          and contract is None and not prior_artifacts.get("material_request_delivery")
+                          and prior_artifacts.get("research_depth_contract")
+                          and _single_section_repair(prior_artifacts, user_prompt))
         request = ModelStageRequest(
             agent_id, system_prompt, user_prompt,
             max_input_bytes=(provider_context_capability(self._stage_budget_provider(agent_id)).max_input_bytes
@@ -3787,6 +3787,7 @@ class ResearchWorkflow:
             purpose="material_coverage" if prior_artifacts.get("material_request_delivery") else "section_delivery" if output_schema == "research-report-section-v1" else "generation",
             reference_bindings=tuple(sorted(bindings.items())),
             input_limit_kind="planning_estimate",
+            protocol_repair_scope="single-item" if single_section else "none",
         )
         try:
             result = executor.execute(request, material_adequacy=gate, language=self.report_language)

@@ -194,6 +194,10 @@ class ClaimView:
     value: str | int | float | bool | None
     evidence_ids: tuple[str, ...] = ()
     assumption_id: str = ""
+    confidence: float | None = None
+    confidence_present: bool = False
+    claim_channel: str = ""
+    evidence_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,6 +649,11 @@ def _typed_section_nodes(section: str, value: Any, language: str) -> tuple[Repor
     return (ReportNode("paragraph", _scalar_text(value, section, language)),)
 
 
+def _model_confidence(claim):
+    value = claim.get("confidence") if isinstance(claim, dict) else None
+    return float(value) if type(value) in (int, float) and 0 <= value <= 1 else None
+
+
 def _claim_nodes(claims: Sequence[ClaimView], raw_claims: Any, language: str) -> tuple[ReportNode, ...]:
     from .report_projection import report_display_value
 
@@ -655,10 +664,7 @@ def _claim_nodes(claims: Sequence[ClaimView], raw_claims: Any, language: str) ->
     }
     grouped: dict[str, dict[str, list[ClaimView]]] = {"high": {}, "medium": {}, "low": {}, "unknown": {}}
     for claim in claims:
-        try:
-            confidence = float(raw_by_id.get(claim.claim_id, {}).get("confidence"))
-        except (TypeError, ValueError):
-            confidence = -1.0
+        confidence = claim.confidence if claim.confidence is not None else -1.0
         tier = "high" if confidence >= 0.8 else "medium" if confidence >= 0.55 else "low" if confidence >= 0 else "unknown"
         confidence_key = f"{confidence:.2f}" if confidence >= 0 else ""
         grouped[tier].setdefault(confidence_key, []).append(claim)
@@ -696,12 +702,286 @@ def _claim_nodes(claims: Sequence[ClaimView], raw_claims: Any, language: str) ->
                 raw = raw_by_id.get(claim.claim_id, {})
                 kind = report_display_value(claim.kind, language)
                 line = f"**{kind}** · {claim.text}"
+                period = _claim_period_label(raw, language)
+                if period and not re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", claim.text):
+                    line += f" ({period})" if language == EN else f"（{period}）"
                 evidence_count = raw.get("evidence_count")
                 if isinstance(evidence_count, int) and evidence_count > 0:
                     note = f" · {evidence_count} valid references" if language == EN else f" · {evidence_count} 條有效引用" if language == ZH_HANT else f" · {evidence_count} 条有效引用"
                     line += note
                 nodes.append(ReportNode("list_item", line, confidence_tier=tier))
     return tuple(nodes)
+
+
+def _claim_period_label(claim: Any, language: str) -> str:
+    """Build a user-facing period only from explicit claim dates/period fields."""
+    if not isinstance(claim, dict):
+        return ""
+    explicit = claim.get("period")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    end_date = str(claim.get("end_date") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date):
+        return ""
+    year = end_date[:4]
+    fiscal_period = str(claim.get("fiscal_period") or "").upper()
+    if fiscal_period == "FY" and str(claim.get("fiscal_year") or year).isdigit():
+        fiscal_year = claim.get("fiscal_year") or year
+        return f"FY {fiscal_year}" if language == EN else f"{fiscal_year}年度"
+    if claim.get("start_date") != f"{year}-01-01":
+        return end_date
+    if end_date.endswith("-09-30"):
+        return f"first nine months of {year}" if language == EN else f"{year}年前三季度"
+    if end_date.endswith("-06-30"):
+        return f"first half of {year}" if language == EN else f"{year}年上半年"
+    return end_date
+
+
+def _verified_report_cells(report_claims, verification, financial, *, section=None):
+    """Join each verified claim back to its original and its current financial cell."""
+    if not isinstance(report_claims, list) or not isinstance(verification, dict) or not isinstance(financial, dict):
+        return {}
+    rows, evidence = verification.get("claim_verifications"), financial.get("evidence")
+    if not isinstance(rows, list) or not isinstance(evidence, list):
+        return {}
+    cells = {}
+    for cell in evidence:
+        if isinstance(cell, dict) and cell.get("kind") == "financial_fact" and isinstance(cell.get("evidence_id"), str):
+            ref = cell["evidence_id"]
+            cells[ref] = cell if ref not in cells else None
+    verified = {}
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("state") != "numeric_verified"
+                or row.get("display_state") != "verified" or row.get("display_eligible") is not True
+                or row.get("calculation_eligible") is not True):
+            continue
+        index, refs = row.get("index"), row.get("evidence_ids")
+        if (type(index) is not int or not 0 <= index < len(report_claims) or not isinstance(refs, list)
+                or len(refs) != 1 or not isinstance(refs[0], str)):
+            continue
+        original, claim, cell = report_claims[index], row.get("normalized_claim"), cells.get(refs[0])
+        if not isinstance(original, dict) or not isinstance(claim, dict) or not cell:
+            continue
+        sections = claim.get("section_ids")
+        if section and claim.get("section_id") != section and not (
+                isinstance(sections, list) and section in sections):
+            continue
+        fields = ("concept", "company_cik", "currency", "unit", "scope", "value", "start_date", "end_date", "fiscal_period")
+        if (row.get("claim_id") and original.get("claim_id") == claim.get("claim_id") == row["claim_id"]
+                and original.get("kind") == claim.get("kind") == "fact"
+                and original.get("evidence_ids") == claim.get("evidence_ids") == refs
+                and cell.get("usage_status") in ("canonical_research", "comparator")
+                and cell.get("scope") == "consolidated" and not cell.get("dimensions") and cell.get("source_url")
+                and all(cell.get(k) == claim.get(k) == original.get(k) for k in fields)):
+            verified[refs[0]] = cell
+    return verified
+
+
+def _verified_financial_quality_comparisons(report_claims, verification, financial, language):
+    """Use verified report cells and the same comparison proofs as the overview."""
+    from .research_calculations import prove_calculation
+
+    cells = _verified_report_cells(report_claims, verification, financial, section="financial_quality")
+    if not cells:
+        return []
+    evidence, verified = financial["evidence"], set(cells)
+
+    labels = {"revenue": ("revenue", "營業收入", "营业收入"),
+              "net_income": ("net income", "淨利潤", "净利润"),
+              "operating_cash_flow": ("operating cash flow", "經營現金流", "经营现金流")}
+    loc = 0 if language == EN else 1 if language == ZH_HANT else 2
+    comparisons = []
+    for collection in ("metrics", "interim_metrics"):
+        subset = {"company": financial.get("company"), collection: financial.get(collection)}
+        result = _financial_change_to_explain(subset, evidence, allowed_ids=verified)
+        if result is None:
+            continue
+        _, _, changes, refs, _ = result
+        period = _claim_period_label(cells[refs[0]], language)
+        pairs, parts = {}, []
+        for position, (concept, change) in enumerate(changes):
+            pairs[concept] = refs[2 * position:2 * position + 2]
+            name = labels[concept][loc]
+            if change == 0:
+                parts.append(name + (" was flat", "同比持平", "同比持平")[loc])
+            else:
+                direction = ((" rose ", "同比增長", "同比增长") if change > 0
+                             else (" fell ", "同比下降", "同比下降"))[loc]
+                parts.append(name + direction + format_percent(abs(change)))
+        text = (f"In {period}, " + ", ".join(parts) + " year over year." if language == EN
+                else period + "，" + "，".join(parts) + "。")
+        if "operating_cash_flow" in pairs and "net_income" in pairs:
+            ratios = []
+            for cash, profit in zip(pairs["operating_cash_flow"], pairs["net_income"]):
+                proof = prove_calculation({"formula": "cash_conversion", "concept": "cash_conversion",
+                    "unit": "ratio", "evidence_ids": [cash, profit], "inputs": {"numerator": cash, "denominator": profit}},
+                    [cells[cash], cells[profit]], derive_value=True)
+                if proof.record:
+                    ratios.append(format_percent(float(proof.record["value"])))
+            if len(ratios) == 2:
+                now, before = ratios
+                text += (f" Operating cash flow as a share of net income moved from {before} to {now}.",
+                         f"經營現金流與淨利潤之比由上年同期的 {before} 變為 {now}。",
+                         f"经营现金流与净利润之比由上年同期的 {before} 变为 {now}。")[loc]
+        comparisons.append((text, refs))
+    return comparisons
+
+
+def _section_financial_refs(section, cells, source_ids, language):
+    """Select only a unique, latest set of cells actually cited by this section."""
+    concepts = {"balance_sheet": ("assets", "liabilities"),
+                "management_and_capital_allocation": ("capital_expenditure",)}.get(section)
+    if not concepts:
+        return []
+    groups = {}
+    for ref, cell in cells.items():
+        if (ref not in source_ids or cell.get("usage_status") != "canonical_research"
+                or cell.get("concept") not in concepts or not cell.get("currency")
+                or not cell.get("company_cik") or not cell.get("accession_number")
+                or not _claim_period_label(cell, language)
+                or type(cell.get("value")) not in (float, int)):
+            continue
+        try:
+            if not math.isfinite(cell["value"]):
+                continue
+        except OverflowError:
+            continue
+        identity = tuple(str(cell.get(k) or "") for k in ("end_date", "company_cik", "accession_number", "currency"))
+        groups.setdefault(identity, {}).setdefault(cell["concept"], []).append(ref)
+    if not groups:
+        return []
+    period = max(key[0] for key in groups)
+    matches = [group for key, group in groups.items() if key[0] == period]
+    if len(matches) != 1 or any(len(matches[0].get(k, ())) != 1 for k in concepts):
+        return []
+    return tuple(matches[0][k][0] for k in concepts)
+
+
+def _section_financial_facts(section, cells, source_ids, language):
+    from .research_calculations import prove_calculation
+
+    refs = _section_financial_refs(section, cells, source_ids, language)
+    if not refs:
+        return []
+    first = cells[refs[0]]
+    period = str(first.get("end_date") or "")
+    def amount_for(cell):
+        if language != EN and cell["currency"] == "CNY" and abs(cell["value"]) >= 100_000_000:
+            return f'{cell["value"] / 100_000_000:,.2f}' + (" 億元" if language == ZH_HANT else " 亿元")
+        return format_money(cell["value"], cell["currency"])
+    amount = amount_for(first)
+    loc = 0 if language == EN else 1 if language == ZH_HANT else 2
+    if section == "management_and_capital_allocation":
+        label = _claim_period_label(first, language)
+        text = (f"Capital expenditure for {label} was {amount}.",
+                f"{label}，資本支出為 {amount}。", f"{label}，资本支出为 {amount}。")[loc]
+    else:
+        assets, liabilities = refs
+        proof = prove_calculation({"formula": "debt_ratio", "concept": "debt_ratio", "unit": "ratio",
+            "evidence_ids": [liabilities, assets], "inputs": {"numerator": liabilities, "denominator": assets}},
+            [cells[liabilities], first], derive_value=True)
+        if not proof.record:
+            return []
+        ratio = format_percent(float(proof.record["value"]))
+        liability = amount_for(cells[liabilities])
+        text = (f"At {period}, liabilities of {liability} represented {ratio} of total assets of {amount}.",
+                f"截至 {period}，總資產為 {amount}，負債合計 {liability}，資產負債率為 {ratio}。",
+                f"截至 {period}，总资产为 {amount}，负债合计 {liability}，资产负债率为 {ratio}。")[loc]
+    return [(text, refs)]
+
+
+def _capital_expenditure_note(current, financial, citations, language):
+    """Explain a verified section's disputed baseline without changing a saved claim."""
+    from .financial_comparatives import capital_expenditure_context
+
+    evidence = financial.get("evidence")
+    metrics = financial.get("interim_metrics")
+    if not isinstance(evidence, list) or not isinstance(metrics, list):
+        return None
+    rows = [dict(row, fact_id=row["evidence_id"][5:]) for row in evidence
+            if isinstance(row, dict) and row.get("kind") == "financial_fact"
+            and row.get("concept") == "capital_expenditure"
+            and isinstance(row.get("evidence_id"), str) and row["evidence_id"].startswith("fact:")
+            and row.get("fact_id", row["evidence_id"][5:]) == row["evidence_id"][5:]]
+    anchor = next((r for r in rows if r["evidence_id"] == current.get("evidence_id")), None)
+    if not anchor or any(anchor.get(k) != v for k, v in current.items()):
+        return None
+    context = capital_expenditure_context(anchor, rows)
+    if not context:
+        return None
+    # Reconcile against the saved metric too. A missing version, a changed
+    # frozen link or a partial refresh cannot upgrade an old statement.
+    matches = [m for m in metrics if isinstance(m, dict) and m.get("period_end") == anchor.get("end_date")
+               and m.get("period_start") == anchor.get("start_date") and m.get("period") == anchor.get("fiscal_period")
+               and m.get("capital_expenditure") == anchor["value"]]
+    if len(matches) != 1:
+        return None
+    versions = matches[0].get("comparison_versions")
+    versions = versions.get("capital_expenditure") if isinstance(versions, dict) else None
+    if not isinstance(versions, list) or len(versions) != 2:
+        return None
+    comparative, original = context["same_filing_comparator"], context["independent_historical"]
+    fields = ("fact_id", "value", "start_date", "end_date", "company_cik", "currency", "scope",
+              "accession_number", "source_url", "source_page", "validation_status")
+    for cell in (comparative, original):
+        if not any(isinstance(v, dict) and all(v.get(k) == cell.get(k) for k in fields) for v in versions):
+            return None
+
+    def cited(cell):
+        locations = citations.get(cell["evidence_id"], ())
+        return bool(locations) and all(url.split("#", 1)[0] == cell["source_url"].split("#", 1)[0]
+            and _report_locator_pages(locator) == (str(cell["source_page"]),) for _, locator, url in locations)
+
+    if not all(cited(cell) for cell in (anchor, comparative, original)):
+        return None
+    loc = 0 if language == EN else 1 if language == ZH_HANT else 2
+    def amount(cell):
+        number = f'{cell["value"]:,.2f}'.removesuffix(".00")
+        if language != EN and cell["currency"] == "CNY":
+            return number + " 元"
+        return f'{cell["currency"]} {number}'
+    period = _claim_period_label(comparative, language)
+    a, b = amount(comparative), amount(original)
+    text = (f"**Filing check** · Capital expenditure for the {period} was {a} in the current filing’s comparative column and {b} in the earlier filing. "
+            "The difference is unexplained. Neither amount establishes a comparable growth rate. This line alone cannot establish free cash flow or total capital allocation.",
+            f"**財報核對** · {period}資本支出，本期報告比較欄為 {a}，同期原報為 {b}。"
+            "兩份披露的差異原因尚未核實，暫不計算同比。單憑此項無法判斷自由現金流或整體資本配置。",
+            f"**财报核对** · {period}资本支出，本期报告比较列为 {a}，同期原报为 {b}。"
+            "两份披露的差异原因尚未核实，暂不计算同比。单凭此项无法判断自由现金流或整体资本配置。")[loc]
+    ids = [comparative["evidence_id"], original["evidence_id"]]
+    annual = context.get("annual_context")
+    if annual and cited(annual):
+        label, value = _claim_period_label(annual, language), amount(annual)
+        text += (f" Capital expenditure for {label} was {value}, a separate full-year figure.",
+                 f"{label}資本支出為 {value}，全年數與上述期間分列。",
+                 f"{label}资本支出为 {value}，全年数与上述期间分列。")[loc]
+        ids.append(annual["evidence_id"])
+    return text, tuple(ids)
+
+
+def _bound_report_claim(node, artifact_id, claims, records):
+    """Associate a trusted text node with its own claim, never a neighbouring score or verdict."""
+    path = re.fullmatch(r"claims\[(\d+)\]\.(text|conclusion|argument)", str(node.get("source_path", "")))
+    if not path or not artifact_id or node.get("source_artifact_id") != artifact_id or not isinstance(claims, list):
+        return None
+    index = int(path[1])
+    record = records.get(index)
+    if not record or index >= len(claims) or not isinstance(claims[index], dict):
+        return None
+    original, claim = claims[index], record.get("normalized_claim")
+    refs = record.get("evidence_ids")
+    if (not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs)
+            or not isinstance(claim, dict) or record.get("display_eligible") is not True
+            or record.get("display_state") != "verified" or node.get("validation_state") != "verified"
+            or not record.get("claim_id") or record["claim_id"] not in node.get("claim_ids", ())
+            or not original.get("claim_id") == claim.get("claim_id") == record["claim_id"]
+            or not original.get(path[2]) == claim.get(path[2]) == node.get("body")
+            or not original.get("evidence_ids") == claim.get("evidence_ids") == refs
+            or original.get("section_ids") != claim.get("section_ids")
+            or original.get("section_id") != claim.get("section_id")
+            or set(node.get("evidence_ids", ())) != set(refs)):
+        return None
+    return original
 
 
 def _section(
@@ -973,11 +1253,62 @@ def _free_cash_flow_gap_label(reason: Any, language: str) -> str:
     return mapping.get(str(reason or ""), mapping["inputs_not_comparable"])
 
 
+def _restated_version_nodes(metric, labels, language):
+    """Keep original and comparable bases visible alongside the source of the adjustment."""
+    english, traditional = language == EN, language == ZH_HANT
+    resolved = metric.get("restated_comparisons")
+    if not isinstance(resolved, dict):
+        return []
+    items = []
+    for concept, pair in resolved.items():
+        if concept not in labels or not isinstance(pair, dict):
+            continue
+        try:
+            proof = pair["proof"]
+            original = next(v for v in pair["versions"] if v["source_url"] != proof["source_url"])
+            adjusted = next(v for v in pair["versions"] if v["fact_id"] == pair["adjusted_fact_id"])
+            urls = [original["source_url"], proof["source_url"]]
+            if any(urlsplit(url).scheme not in {"http", "https"} or not urlsplit(url).netloc
+                   or urlsplit(url).username or re.search(r"[\s()<>]", url) for url in urls):
+                continue
+            page, reason = int(proof["table_page"]), int(proof["reason_page"])
+            if page <= 0 or reason != page + 1:
+                continue
+            before, after = Decimal(str(original["value"])), Decimal(str(adjusted["value"]))
+            growth = Decimal(str(metric[concept + "_growth"]))
+            if not all(value.is_finite() for value in (before, after, growth)):
+                continue
+            year = int(original["fiscal_year"])
+            ids = (pair["current_fact_id"], original["fact_id"], adjusted["fact_id"])
+            old_url = urls[0].split("#")[0] + f"#page={int(original['source_page'])}"
+            new_url = urls[1].split("#")[0]
+        except (KeyError, TypeError, ValueError, InvalidOperation, StopIteration):
+            continue
+        label = labels[concept][0 if english else 1 if traditional else 2]
+        text = (f"**{label} · {year} Q3** [Original]({old_url}) CNY {before:,.2f}, "
+                f"[adjusted]({new_url}#page={page}) CNY {after:,.2f}. "
+                f"[Comparable change]({new_url}#page={reason}) {growth:.2%}." if english else
+                f"**{label} · {year} Q3** [原報]({old_url}) {before:,.2f} 元，"
+                f"[重述後]({new_url}#page={page}) {after:,.2f} 元，[可比同比]({new_url}#page={reason}) {growth:.2%}。"
+                if traditional else
+                f"**{label} · {year} Q3** [原报]({old_url}) {before:,.2f} 元，"
+                f"[重述后]({new_url}#page={page}) {after:,.2f} 元，[可比同比]({new_url}#page={reason}) {growth:.2%}。")
+        items.append(ReportNode("list_item", text, role="fact",
+            source_ids=tuple("fact:" + str(key) for key in ids)))
+    if not items:
+        return []
+    period = f"{metric.get('year', '')} Q3"
+    title = (f"{period} · Restated for a combination under common control" if english else
+             f"{period} · 同一控制下企業合併重述口徑" if traditional else f"{period} · 同一控制下企业合并重述口径")
+    return [ReportNode("heading", title, level=3), *items]
+
+
 def _comparison_version_nodes(metrics, language, currency):
     """Expose differing official versions without selecting or averaging them."""
     english, traditional = language == EN, language == ZH_HANT
     labels = {
         "revenue": ("Revenue", "營業收入", "营业收入"),
+        "cost_of_revenue": ("Cost of revenue", "營業成本", "营业成本"),
         "operating_income": ("Operating profit", "營業利潤", "营业利润"),
         "net_income": ("Group net profit", "合併淨利潤", "合并净利润"),
         "parent_net_income": ("Profit attributable to owners", "歸母淨利潤", "归母净利润"),
@@ -988,8 +1319,10 @@ def _comparison_version_nodes(metrics, language, currency):
         "equity": ("Owners' equity", "歸母權益", "归母权益"),
         "total_equity": ("Group equity", "合併總權益", "合并总权益"),
     }
-    nodes, seen = [], set()
+    nodes, seen, restated = [], set(), []
     for metric in metrics:
+        if isinstance(metric, dict):
+            restated.extend(_restated_version_nodes(metric, labels, language))
         versions = metric.get("comparison_versions") if isinstance(metric, dict) else None
         if not isinstance(versions, dict):
             continue
@@ -1012,7 +1345,18 @@ def _comparison_version_nodes(metrics, language, currency):
                 names = labels.get(concept)
                 label = names[0 if english else 1 if traditional else 2] if names else (
                     "Financial value" if english else "財務數值" if traditional else "财务数值")
+                # The hidden comparator lane also stores historical original filings.
                 comparative = str(candidate.get("usage_status", "")).casefold() == "comparator"
+                metadata = metric.get("money_metadata")
+                current = metadata.get(concept) if isinstance(metadata, dict) else None
+                if (isinstance(current, dict) and current.get("accession_number")
+                        and candidate.get("accession_number") and isinstance(current.get("period_end"), str)
+                        and isinstance(candidate.get("end_date"), str) and candidate["end_date"] < current["period_end"]):
+                    comparative = candidate["accession_number"] == current["accession_number"]
+                elif candidate.get("source_document") and candidate.get("fiscal_period") == "Q3":
+                    title_year = re.search(r"(20\d\d)\s*年第三季度报告", candidate["source_document"])
+                    if title_year:
+                        comparative = title_year[1] != str(candidate.get("fiscal_year"))
                 version = ("Comparative column" if comparative else "Original report") if english else (
                     "比較欄" if comparative else "原報") if traditional else ("比较列" if comparative else "原报")
                 stated_currency = str(candidate.get("currency") or candidate.get("unit") or currency or "").upper()
@@ -1027,14 +1371,16 @@ def _comparison_version_nodes(metrics, language, currency):
                 try:
                     parsed = urlsplit(url)
                     if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.username:
+                        if type(page) is int and page > 0:
+                            url = url.split("#", 1)[0] + f"#page={page}"
                         source = f"[{source or version}]({url})"
                 except ValueError:
                     pass
                 nodes.append(ReportNode("list_item", f"**{label} · {period} · {version}:** {value} · {source}",
                     role="fact", source_ids=(f"fact:{candidate['fact_id']}",) if candidate.get("fact_id") else ()))
     if not nodes:
-        return []
-    return [ReportNode("heading", "Official source versions pending reconciliation" if english else
+        return restated
+    return [*restated, ReportNode("heading", "Official source versions pending reconciliation" if english else
         "待釐清的官方版本差異" if traditional else "待澄清的官方版本差异", level=3),
         ReportNode("paragraph", "Both official values are retained below. Only calculations depending on the disputed baseline are paused; other verified data remains usable." if english else
             "以下並列保留官方原報與比較欄。僅暫停依賴爭議基數的計算，其他已核驗資料仍可使用。" if traditional else
@@ -1259,18 +1605,20 @@ def _financial_nodes(
         for code in dict.fromkeys(period_diagnostics)
     ]
     if latest is not None:
-        covered = opening_concepts if metric_periods[id(latest)].period_end == opening_period else frozenset()
         detail_items: list[tuple[str, str, bool]] = [
             (("Cash conversion" if english else "現金利潤轉化率" if traditional else "现金利润转化率"), format_cash_conversion(latest, language), metric_applicable(latest, "cash_conversion") and "cash_conversion_status" in latest),
             (("Definition" if english else "計算口徑" if traditional else "计算口径"), cash_conversion_definition(latest, language), metric_applicable(latest, "cash_conversion") and "cash_conversion_status" in latest),
             (("Gross margin" if english else "毛利率"), format_percent(latest.get("gross_margin")), latest.get("gross_margin") is not None),
-            (("Net income growth" if english else "淨利潤增長" if traditional else "净利润增长"), format_growth(latest.get("net_income_growth"), latest.get("net_income_growth_status"), language), "net_income" not in covered and (latest.get("net_income_growth") is not None or latest.get("net_income_growth_status") is not None)),
-            (("Operating cash-flow growth" if english else "經營現金流增長" if traditional else "经营现金流增长"), format_growth(latest.get("operating_cash_flow_growth"), latest.get("operating_cash_flow_growth_status"), language), "operating_cash_flow" not in covered and (latest.get("operating_cash_flow_growth") is not None or latest.get("operating_cash_flow_growth_status") is not None)),
+            (("Net income growth" if english else "淨利潤增長" if traditional else "净利润增长"), format_growth(latest.get("net_income_growth"), latest.get("net_income_growth_status"), language), latest.get("net_income_growth") is not None or latest.get("net_income_growth_status") is not None),
+            (("Operating cash-flow growth" if english else "經營現金流增長" if traditional else "经营现金流增长"), format_growth(latest.get("operating_cash_flow_growth"), latest.get("operating_cash_flow_growth_status"), language), latest.get("operating_cash_flow_growth") is not None or latest.get("operating_cash_flow_growth_status") is not None),
         ]
         visible_details = [(label, value) for label, value, visible in detail_items if visible]
         if visible_details:
+            period = metric_periods[id(latest)]
+            heading = ("Growth metrics" if english else "增長指標" if traditional else "增长指标") if is_bank else (
+                "Growth and quality metrics" if english else "增長與品質指標" if traditional else "增长与质量指标")
             nodes.extend((
-                ReportNode("heading", ("Growth metrics" if english else "增長指標" if traditional else "增长指标") if is_bank else ("Growth and quality metrics" if english else "增長與品質指標" if traditional else "增长与质量指标"), level=3),
+                ReportNode("heading", f"{heading} · {period.year} {period.period}", level=3),
                 *(ReportNode("list_item", f"**{label}:** {value}" if english else f"**{label}：** {value}") for label, value in visible_details),
             ))
         tensions = [
@@ -1436,7 +1784,7 @@ def _process_status_label(status: str, language: str) -> str:
     return label[0]
 
 
-def _financial_change_to_explain(content, evidence):
+def _financial_change_to_explain(content, evidence, *, allowed_ids=None):
     """Derive the opening comparison from the same accepted cells shown in the report."""
     from .financial_comparatives import comparison_binding
     from .research_calculations import prove_calculation
@@ -1465,11 +1813,13 @@ def _financial_change_to_explain(content, evidence):
             for concept in concepts:
                 entry = metadata.get(concept) or {}
                 current = "fact:" + str(entry.get("fact_id") or "")
-                if current not in accepted:
+                if current not in accepted or allowed_ids is not None and current not in allowed_ids:
                     continue
                 comparison = comparison_binding(accepted[current], records)
                 prior = "fact:" + str(comparison.prior_fact_id or "")
                 if comparison.status != "available" or prior not in accepted:
+                    continue
+                if allowed_ids is not None and prior not in allowed_ids:
                     continue
                 proof = prove_calculation({"concept": concept + "_growth", "formula": concept + "_growth", "unit": "ratio",
                     "evidence_ids": [current, prior], "inputs": {"current": current, "previous": prior}},
@@ -1500,6 +1850,60 @@ def _report_locator_pages(locator: str) -> tuple[str, ...]:
             if 0 <= last - first <= 30:
                 result.extend(map(str, range(first, last + 1)))
     return tuple(dict.fromkeys(result))
+
+
+def _report_sources(evidence, frozen_sources, locale):
+    # A historical frozen citation sometimes has only a URL and a locator.
+    # Use the original's title when its URL identifies one document. Never
+    # replace a frozen citation's URL or page with a newer financial record.
+    records = [row for row in evidence if isinstance(row, dict)] if isinstance(evidence, list) else []
+    frozen_ids = {row["evidence_id"] for row in frozen_sources}
+    visible = [row for row in records if row.get("evidence_id") not in frozen_ids] + frozen_sources
+    def document_url(row):
+        url = str(row.get("source_url") or row.get("url") or "").strip()
+        return re.sub(r"#page=[1-9]\d*$", "", url, flags=re.IGNORECASE)
+
+    document_ids = {}
+    titles = {}
+    for row in (*records, *frozen_sources):
+        url = document_url(row)
+        doc = str(row.get("document_id") or "")
+        if doc:
+            document_ids.setdefault(url, set()).add(doc)
+        title = str(row.get("source_document") or row.get("title") or "").strip()
+        if title and title.casefold() not in {"source", "来源", "來源"}:
+            priority = 2 if row.get("source_document") else 1
+            if priority > titles.get((url, doc), (0, ""))[0]:
+                titles[url, doc] = (priority, title)
+
+    groups = {}
+    for row in visible:
+        url = document_url(row)
+        if not url:
+            continue
+        known = document_ids.get(url, ())
+        doc = str(row.get("document_id") or (next(iter(known)) if len(known) == 1 else ""))
+        locations = groups.setdefault((url, doc), {})
+        locator = str(row.get("locator") or "").strip()
+        if not locator:
+            page = row.get("source_page") or row.get("page")
+            if page is None:
+                fragment = re.search(r"#page=([1-9]\d*)$", str(row.get("source_url") or row.get("url") or ""), re.I)
+                page = fragment.group(1) if fragment else None
+            if page is not None and re.fullmatch(r"[1-9]\d{0,5}", str(page)):
+                locator = f"page:{page}"
+        locations[str(row.get("evidence_id") or ""), locator] = None
+
+    fallback = "Original disclosure" if locale == EN else "原始披露文件"
+    sources = []
+    for index, ((url, doc), locations) in enumerate(groups.items(), 1):
+        _, title = titles.get((url, doc), (0, ""))
+        if len(document_ids.get(url, ())) <= 1:
+            title = max(titles.get((url, doc), (0, "")), titles.get((url, ""), (0, "")))[1]
+        locators = tuple(dict.fromkeys(loc for _, loc in locations if loc))
+        sources.append(SourceRef(f"source-{index}", doc or url, title or fallback, url, locators,
+            tuple(dict.fromkeys(key for key, _ in locations if key)), tuple(locations), not bool(locators)))
+    return tuple(sources), visible
 
 
 _REPORT_SECTION_KEYS = (
@@ -1964,9 +2368,55 @@ def assemble_report_document(
     raw_claims = raw_report.get("claims", []) if isinstance(raw_report, dict) else []
     if raw_claims in (None, "", [], {}):
         raw_claims = display_report.get("claims") or stage_fallbacks.get("claims", [])
+    final_verification = (
+        final.get("content", {}).get("verification")
+        if isinstance(final, dict) and isinstance(final.get("content"), dict)
+        else None
+    )
+    verification_by_claim = {}
+    rows = final_verification.get("claim_verifications") if isinstance(final_verification, dict) else None
+    if (isinstance(rows, list) and isinstance(raw_report, dict) and raw_claims is raw_report.get("claims")
+            and isinstance(raw_claims, list)):
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("claim_id"):
+                continue
+            index = row.get("index")
+            if type(index) is not int or not 0 <= index < len(raw_claims):
+                continue
+            original = raw_claims[index]
+            if isinstance(original, dict) and original.get("claim_id") == row["claim_id"]:
+                verification_by_claim[index] = row if index not in verification_by_claim else None
     source_claims = raw_claims
+    if isinstance(raw_claims, list) and verification_by_claim:
+        enriched_claims: list[Any] = []
+        for index, original in enumerate(raw_claims):
+            if not isinstance(original, dict):
+                enriched_claims.append(original)
+                continue
+            enriched = dict(original)
+            record = verification_by_claim.get(index)
+            normalized = record.get("normalized_claim") if isinstance(record, dict) else None
+            if isinstance(record, dict):
+                if record.get("display_eligible") is True:
+                    enriched["state"] = str(record.get("display_state") or "unverified")
+                elif record.get("state") in {"contradicted", "rejected", "invalid"}:
+                    enriched["state"] = "rejected"
+                else:
+                    enriched["state"] = "unverified"
+                if isinstance(normalized, dict) and normalized.get("claim_id") == original.get("claim_id"):
+                    for field in (
+                        "confidence", "evidence_id", "claim_channel", "fiscal_year",
+                        "fiscal_period", "start_date", "end_date", "filed_at",
+                        "form_type", "scope", "market", "company_cik", "source_document",
+                    ):
+                        if field not in enriched and field in normalized:
+                            enriched[field] = normalized[field]
+                    if "evidence_ids" not in enriched and isinstance(normalized.get("evidence_ids"), list):
+                        enriched["evidence_ids"] = normalized["evidence_ids"]
+            enriched_claims.append(enriched)
+        source_claims = enriched_claims
     safe_claims = project_report_value(
-        raw_claims,
+        source_claims,
         include_technical=include_technical,
         section="claims",
         available_evidence=available_evidence,
@@ -1985,7 +2435,10 @@ def assemble_report_document(
             restored = dict(projected)
             for field in (
                 "claim_id", "company", "concept", "period", "scope", "currency",
-                "unit", "evidence_ids", "assumption_id", "value", "state",
+                "unit", "evidence_id", "evidence_ids", "assumption_id", "value",
+                "state", "confidence", "claim_channel", "fiscal_year", "fiscal_period",
+                "start_date", "end_date", "filed_at", "form_type", "market",
+                "company_cik", "source_document",
             ):
                 if field in original:
                     restored[field] = original[field]
@@ -2000,9 +2453,10 @@ def assemble_report_document(
                 continue
             text = raw.get("text")
             valid = isinstance(text, str)
+            confidence = _model_confidence(raw)
             claim_identity = ClaimIdentity(
                 company=str(raw.get("company", "") or ""), concept=str(raw.get("concept", "") or ""),
-                period=str(raw.get("period", "") or ""), scope=str(raw.get("scope", "") or ""),
+                period=_claim_period_label(raw, locale), scope=str(raw.get("scope", "") or ""),
                 currency=str(raw.get("currency", "") or ""), unit=str(raw.get("unit", "") or ""),
             )
             evidence_ids = tuple(dict.fromkeys(str(item) for item in raw.get("evidence_ids", []) if isinstance(item, (str, int)))) if isinstance(raw.get("evidence_ids", []), list) else ()
@@ -2013,7 +2467,12 @@ def assemble_report_document(
             if key in seen:
                 continue
             seen.add(key)
-            claims.append(ClaimView(claim_id, text if valid else "", str(raw.get("kind", "claim")), state, claim_identity, value, evidence_ids, str(raw.get("assumption_id", "") or "")))
+            claims.append(ClaimView(
+                claim_id, text if valid else "", str(raw.get("kind", "claim")), state,
+                claim_identity, value, evidence_ids, str(raw.get("assumption_id", "") or ""),
+                confidence, "confidence" in raw, str(raw.get("claim_channel", "") or ""),
+                str(raw.get("evidence_id", "") or ""),
+            ))
             if not valid:
                 diagnostics.append(DeliveryDiagnostic("claim_text_not_string", "presentation", f"claims[{index}].text", (claim_id,), "This claim was isolated; repair its text field before relying on it."))
 
@@ -2021,37 +2480,11 @@ def assemble_report_document(
     # nodes keep their own frozen links: reusing an evidence ID in a later
     # financial refresh must not silently redirect an existing conclusion.
     frozen_sources = [source for unit in trusted_nodes for source in unit.get("sources", ())]
-    frozen_ids = {source["evidence_id"] for source in frozen_sources}
-    display_evidence = [row for row in evidence if isinstance(row, dict)
-        and row.get("evidence_id") not in frozen_ids] if isinstance(evidence, list) else []
-    display_evidence.extend(frozen_sources)
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
-    if display_evidence:
-        for raw in display_evidence:
-            if not isinstance(raw, dict):
-                continue
-            url = str(raw.get("source_url", raw.get("url", "")) or "").strip()
-            if not url:
-                continue
-            document_id = str(raw.get("document_id", "") or "")
-            title = str(raw.get("title", raw.get("concept", "Source")) or "Source")
-            key = (document_id or url, url)
-            group = grouped.setdefault(key, {"title": title, "document_id": document_id or url, "locators": [], "evidence_ids": [], "evidence_locations": []})
-            locator = str(raw.get("locator", "") or "").strip()
-            evidence_id = str(raw.get("evidence_id", "") or "").strip()
-            if locator and locator not in group["locators"]:
-                group["locators"].append(locator)
-            if evidence_id and evidence_id not in group["evidence_ids"]:
-                group["evidence_ids"].append(evidence_id)
-            if (evidence_id, locator) not in group["evidence_locations"]:
-                group["evidence_locations"].append((evidence_id, locator))
-    sources = tuple(SourceRef(
-        f"source-{index}", value["document_id"], value["title"], key[1], tuple(value["locators"]),
-        tuple(value["evidence_ids"]), tuple(value["evidence_locations"]),
-        not bool(value["locators"]),
-    ) for index, (key, value) in enumerate(grouped.items(), 1))
-    citations = {evidence_id: (source.title, locator, source.url)
-                 for source in sources for evidence_id, locator in source.evidence_locations}
+    sources, display_evidence = _report_sources(evidence, frozen_sources, locale)
+    citations = {}
+    for source in sources:
+        for evidence_id, locator in source.evidence_locations:
+            citations.setdefault(evidence_id, []).append((source.title, locator, source.url))
 
     def source_link(label, url, page=None):
         if not url.startswith(("https://", "http://")):
@@ -2059,32 +2492,26 @@ def assemble_report_document(
         destination = url.split("#", 1)[0] + f"#page={page}" if page else url
         return f"[{label}]({destination})"
 
-    def locator_links(label, url, locator):
+    def locator_links(title, url, locator):
         pages = _report_locator_pages(locator)
-        if len(pages) <= 1:
-            return source_link(label, url, pages[0] if pages else None)
-        return " · ".join(source_link(
-            f"{label} · " + (f"page {page}" if locale == EN else f"第 {page} 頁" if locale == ZH_HANT else f"第 {page} 页"),
-            url, page) for page in pages)
+        if include_technical and locator:
+            return [source_link(" · ".join(filter(None, (title, locator))), url, page)
+                    for page in pages or (None,)]
+        if pages:
+            labels = [f"page {page}" if locale == EN else f"第 {page} 頁" if locale == ZH_HANT
+                      else f"第 {page} 页" for page in pages]
+            return [source_link(" · ".join(filter(None, (title, label))), url, page)
+                    for page, label in zip(pages, labels)]
+        detail = re.sub(r"(?:[;/]\s*)?\b(?:characters?|chars?)\s*:\s*\d+(?:\s*-\s*\d+)?", "", locator, flags=re.I).strip()
+        label = " · ".join(filter(None, (title, detail)))
+        return [source_link(label, url)] if label else []
 
     def citation_note(evidence_ids):
         labels = []
-        seen = set()
         for evidence_id in evidence_ids:
-            reference = citations.get(evidence_id)
-            if reference is None:
-                continue
-            title, locator, url = reference
-            # A single judgment may use several statement pages and a separate
-            # management disclosure. Keep each distinct source page accessible.
-            identity = (url or title, tuple(_report_locator_pages(locator)) or locator)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            label = f"{title} ({locator})" if locator else title
-            label = locator_links(label, url, locator)
-            labels.append(label)
-        return " · ".join(labels)
+            for title, locator, url in citations.get(evidence_id, ()):
+                labels.extend(locator_links(title, url, locator))
+        return " · ".join(dict.fromkeys(labels))
 
     def original_page_links(evidence_ids):
         wanted = set(evidence_ids)
@@ -2470,8 +2897,15 @@ def assemble_report_document(
             text = (f"Through {end}, year-over-year changes were {figures}.",
                     f"截至 {end}，同比變動為{figures}。", f"截至 {end}，同比变动为{figures}。")[loc]
             if newest > end:
-                text += (f" The {newest} data do not yet support the same comparison.",
-                         f" {newest} 的資料尚不足以做同口徑比較。", f" {newest} 的数据尚不足以做同口径比较。")[loc]
+                adjusted = any(isinstance(row, dict) and row.get("period_end") == newest
+                               and row.get("restated_comparisons") for row in financial_content.get("interim_metrics") or ())
+                if adjusted:
+                    text += (f" For {newest}, see the restated comparisons in the interim table.",
+                             f" {newest} 的可比同比見中期資料下方的重述說明。",
+                             f" {newest} 的可比同比见中期数据下方的重述说明。")[loc]
+                else:
+                    text += (f" The {newest} data do not yet support the same comparison.",
+                             f" {newest} 的資料尚不足以做同口徑比較。", f" {newest} 的数据尚不足以做同口径比较。")[loc]
             follow = (("In the next filing, check whether net interest income, fees or credit costs explain the change.",
                        "下期請核對利息淨收入、手續費與信用成本能否解釋變動。", "下期请核对利息净收入、手续费与信用成本能否解释变动。") if bank else
                       ("To establish the cause and whether it can persist, check the next filing's cash-flow reconciliation and changes in receivables, inventory and payables.",
@@ -2689,12 +3123,78 @@ def assemble_report_document(
     # Extensible, independently proven sections share the SAME commit/read
     # path. Registration controls preferred order/labels, never factual trust.
     section_keys = tuple(dict.fromkeys((*_REPORT_SECTION_KEYS, *trusted_by_section))) if safe_artifacts else ()
+    final_id = final.get("artifact_id") if final else None
+    # The presentation projection strips section IDs. Bind only against the
+    # unmodified claims on the selected final artifact, never a display row.
+    committed_claims = raw_report.get("claims") if isinstance(raw_report, dict) else None
+    bound_claims = {unit["node_id"]: _bound_report_claim(unit, final_id, committed_claims, verification_by_claim)
+                    for unit in trusted_by_section.get("claims", ())}
+    verified_cells = _verified_report_cells(committed_claims, final_verification, financial_content)
+    capital_section = "management_and_capital_allocation"
+    capital_units = [unit for unit in trusted_by_section.get(capital_section, ())
+                     if final_id and unit.get("source_artifact_id") == final_id]
+    capital_refs = {ref for unit in capital_units for ref in unit.get("evidence_ids", ())}
+    capital_ids = _section_financial_refs(capital_section, verified_cells, capital_refs, locale)
+    capital_note = None
+    if capital_ids and capital_section not in revoked_sections and "claims" not in revoked_sections:
+        capital_note = _capital_expenditure_note(verified_cells[capital_ids[0]], financial_content, citations, locale)
     for key in section_keys:
         if key in trusted_by_section:
             # The normal and emergency lanes consume the same commit-time
             # nodes. Neither an artifact-wide passed bit nor another section
             # can promote this body's validation state.
             proven_nodes = []
+            comparison_ids = []
+            section_refs = {ref for unit in trusted_by_section[key] if unit.get("source_artifact_id") == final_id
+                            for ref in unit.get("evidence_ids", ())}
+            if (key in {"balance_sheet", "management_and_capital_allocation", "existing_growth_engines"}
+                    and key not in revoked_sections and "claims" not in revoked_sections and final_id
+                    and not any(unit.get("validation_state") == "verified" for unit in trusted_by_section[key])):
+                for text, ids in _section_financial_facts(key, verified_cells, section_refs, locale):
+                    links = citation_note(ids)
+                    if links and all(ref in citations for ref in ids):
+                        comparison_ids.extend(ids)
+                        proven_nodes.append(ReportNode("paragraph", f"{text} · {links}", role="fact", source_ids=ids,
+                            validation_record=ValidationRecord(state="verified", passed=True,
+                                validator="financial-calculation", evidence_ids=ids, source_artifact_id=final_id)))
+                # Keep the original quote and its own proof separate from the
+                # model's limitation. A shared page alone cannot assign a quote.
+                seen_quotes = set()
+                for unit in trusted_by_section.get("claims", ()):
+                    claim = bound_claims.get(unit["node_id"])
+                    if not claim or unit.get("role") != "source_quote":
+                        continue
+                    sections = claim.get("section_ids")
+                    if claim.get("section_id") != key and not (isinstance(sections, list) and key in sections):
+                        continue
+                    ids = tuple(unit["evidence_ids"])
+                    links = citation_note(ids)
+                    if (not links or not set(ids) <= section_refs or not all(ref in citations for ref in ids)
+                            or (unit["body"], links) in seen_quotes):
+                        continue
+                    seen_quotes.add((unit["body"], links))
+                    comparison_ids.extend(ids)
+                    proven_nodes.append(ReportNode("quote", f'{unit["body"]} · {links}', role="source_quote",
+                        source_ids=ids, validation_record=node_validation_record(unit)))
+            if (key == "financial_quality" and key not in revoked_sections and final
+                    and not any(unit.get("role") in {"fact", "analysis"} and unit.get("validation_state") == "verified"
+                                for unit in trusted_by_section[key])):
+                for text, ids in _verified_financial_quality_comparisons(
+                        raw_report.get("claims") if isinstance(raw_report, dict) else None,
+                        final_verification, financial_content, locale):
+                    links = citation_note(ids)
+                    if not links or not all(ref in citations for ref in ids):
+                        continue
+                    comparison_ids.extend(ids)
+                    proven_nodes.append(ReportNode("paragraph", f"{text} · {links}", role="fact", source_ids=ids,
+                        validation_record=ValidationRecord(state="verified", passed=True,
+                            validator="financial-calculation", evidence_ids=ids,
+                            source_artifact_id=str(final.get("artifact_id") or ""))))
+            if key == capital_section and capital_note:
+                text, ids = capital_note
+                comparison_ids.extend(ids)
+                proven_nodes.append(ReportNode("paragraph", f"{text} · {citation_note(ids)}", role="notice",
+                    source_ids=ids, materiality="non_material"))
             pending_units = [
                 unit for unit in trusted_by_section[key]
                 if unit.get("role") == "analysis" and unit.get("validation_state") == "partial"
@@ -2744,10 +3244,20 @@ def assemble_report_document(
                     )
                     unit_note_groups[str(unit["node_id"])] = group
             emitted_context = set()
+            displayed_quotes = set()
             for unit in trusted_by_section[key]:
                 if intensity and unit.get("role") == "analysis" and unit.get("validation_state") == "partial":
                     continue
                 record = node_validation_record(unit)
+                claim = bound_claims.get(unit["node_id"]) if key == "claims" else None
+                score = _model_confidence(claim)
+                if key == "claims" and not include_technical and unit.get("role") == "source_quote":
+                    links = citation_note(record.evidence_ids)
+                    if links and isinstance(unit["body"], str):
+                        identity = (" ".join(unit["body"].split()), links, score)
+                        if identity in displayed_quotes:
+                            continue
+                        displayed_quotes.add(identity)
                 for context_label in unit.get("context", ()):
                     identity = (context_label.get("path"), context_label.get("field"), context_label.get("text"))
                     if key == 'growth_opportunities' and '_display_opportunity_identity' in unit and context_label.get('field') == 'title':
@@ -2783,6 +3293,15 @@ def assemble_report_document(
                     role=unit["role"], source_ids=record.evidence_ids, record=record, materiality="material"))
                 if intensity and unit["role"] == "analysis_hypothesis":
                     marker = "Analysis hypothesis" if locale == EN else "分析假設" if locale == ZH_HANT else "分析假设"
+                    if (capital_note and key in (capital_section, "financial_quality") and isinstance(body, str)
+                            and capital_ids[0] in record.evidence_ids
+                            and any(other.get("body") == body and set(other.get("evidence_ids", ())) == set(record.evidence_ids)
+                                    for other in capital_units)
+                            and re.search(r"资本支出|资本开支|資本支出|資本開支|capital expenditure|capex", body, re.I)
+                            and re.search(r"缺少|缺乏|未提供|missing|unavailable|lack", body, re.I)):
+                        marker = ("Original assessment · see the filing check in Management and capital allocation" if locale == EN else
+                                  "原分析假設 · 同期數已披露，口徑差異見「管理層與資本配置」" if locale == ZH_HANT else
+                                  "原分析假设 · 同期数已披露，口径差异见“管理层与资本配置”")
                     annotated = [replace(node, text=f"**{marker}** · {node.text}")
                                  if node.kind in {"paragraph", "list_item"} else node for node in annotated]
                 if intensity and (citation := citation_note(record.evidence_ids)):
@@ -2790,6 +3309,12 @@ def assemble_report_document(
                                   if annotated[i].kind in {"paragraph", "list_item"}), None)
                     if index is not None:
                         annotated[index] = replace(annotated[index], text=f"{annotated[index].text} · {citation}")
+                if score is not None:
+                    label = "Model confidence" if locale == EN else "模型信心程度" if locale == ZH_HANT else "模型置信度"
+                    for i, node in enumerate(annotated):
+                        if node.kind in {"paragraph", "list_item"}:
+                            annotated[i] = replace(node, text=f"{node.text} · {label} {format_percent(score)}")
+                            break
                 note_group = unit_note_groups.get(str(unit.get("node_id") or ""))
                 if note_group is not None:
                     marker_index = next((index for index in range(len(annotated) - 1, -1, -1)
@@ -2822,7 +3347,8 @@ def assemble_report_document(
                     materiality="non_material",
                     verification_note_id=note_group["id"],
                 ))
-            refs = tuple(dict.fromkeys(ref for unit in trusted_by_section[key] for ref in unit.get("evidence_ids", ())))
+            refs = tuple(dict.fromkeys(comparison_ids + [
+                ref for unit in trusted_by_section[key] for ref in unit.get("evidence_ids", ())]))
             verified_section = all(unit.get("validation_state") == "verified" for unit in trusted_by_section[key])
             add_section("opposing-views" if key == "counterarguments" else key,
                         _localized_section_title(key, locale), proven_nodes, evidence_ids=refs,
@@ -2935,6 +3461,31 @@ def assemble_report_document(
                 title = "驗證結果" if locale == ZH_HANT else "验证结果"
                 nodes = [ReportNode("list_item", f"是否通過：{yes}" if locale == ZH_HANT else f"是否通过：{yes}")]
                 nodes.extend(ReportNode("list_item", f"{label}：{verification.get(field, 0)}") for field, label in ((("claim_count", "結論數量"), ("verified_claim_count", "已驗證結論"), ("unsupported_fact_count", "無證據事實")) if locale == ZH_HANT else (("claim_count", "结论数量"), ("verified_claim_count", "已验证结论"), ("unsupported_fact_count", "无证据事实"))))
+            pending_risks = sum(
+                1 for index, row in verification_by_claim.items()
+                if row and row.get("state") == "reference_only" and row.get("display_state") == "pending_verification"
+                and source_claims[index].get("kind") == "risk")
+            if pending_risks:
+                message = (f"{pending_risks} risk statements have references and still need verification." if locale == EN
+                           else f"另有 {pending_risks} 條風險判斷附有出處，仍待核驗。" if locale == ZH_HANT
+                           else f"另有 {pending_risks} 条风险判断附有出处，仍待核验。")
+                nodes.append(ReportNode("list_item", message, role="notice"))
+            # Match the verification ledger's denominator before deduplicating display rows.
+            scores = ([_model_confidence(row) for row in source_claims] if isinstance(source_claims, list)
+                      else [claim.confidence for claim in claims])
+            scored = sum(score is not None for score in scores)
+            if scores and not scored:
+                message = ("The model supplied no valid confidence scores for these claims." if locale == EN
+                           else "模型未提供這些結論的有效信心分數。" if locale == ZH_HANT
+                           else "模型未提供这些结论的有效置信度分数。")
+                nodes.append(ReportNode("list_item", message, role="notice"))
+            elif scores:
+                message = (f"The model scored {scored} of {len(scores)} claims. These self-assessments are separate from evidence checks."
+                           if locale == EN else
+                           f"{len(scores)} 條結論中有 {scored} 條提供有效的模型信心分數。模型自評與證據核驗分開記錄。"
+                           if locale == ZH_HANT else
+                           f"{len(scores)} 条结论中有 {scored} 条提供有效的模型置信度。模型自评与证据核验分开记录。")
+                nodes.append(ReportNode("list_item", message, role="notice"))
             if include_technical and isinstance(verification.get("issues"), list):
                 nodes.extend(ReportNode("list_item", str(issue)) for issue in verification["issues"])
             nodes.extend(_financial_conflict_nodes(verification, display_evidence, locale))
@@ -2946,9 +3497,10 @@ def assemble_report_document(
         for source in sources:
             label = source_link(source.title, source.url)
             if source.locators:
-                locations = " · ".join(locator_links(locator, source.url, locator)
-                                       for locator in source.locators)
-                label = f"{label} · {locations}"
+                locations = dict.fromkeys(link for locator in source.locators
+                                          for link in locator_links("", source.url, locator))
+                if locations:
+                    label += " · " + " · ".join(locations)
             source_nodes.append(ReportNode(
                 "list_item",
                 label,

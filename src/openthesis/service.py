@@ -64,7 +64,7 @@ from .financial_sources.disclosures import (
 from .research_content_flow import report_flow
 from .research_readiness import readiness, primary_market_alternative
 from .filing_selection import select_research_filings
-from .i18n import EN, ZH_HANT, normalize_language, resolve_system_language, resolve_ui_language, translate_error
+from .i18n import EN, ZH_HANT, normalize_language, resolve_system_language, resolve_ui_language, translate, translate_error
 from .market_data import MarketDataError, MarketDataModule
 from .company_search import OfficialCompanySearch, SEARCH_CONTRACT
 from .official_network import OfficialNetworkPolicy, OfficialNetworkError
@@ -328,6 +328,7 @@ class _ResearchJob:
             "blocked_reason": self.blocked_reason,
             "revision": self.revision,
             "state": self.state,
+            "ui_language": self.ui_language,
             "message": self.message,
             "percent": self.percent,
             "run_id": self.run_id,
@@ -2328,6 +2329,7 @@ class AppService:
         return result
 
     def list_research_tasks(self, **options) -> dict:
+        self._task_dispatcher.reconcile()
         return self.storage.list_research_jobs(**options)
 
     def continue_research_queue(self) -> dict:
@@ -2654,6 +2656,7 @@ class AppService:
                 "remote_billing_stopped": False}
 
     def get_research_status(self, job_id: str) -> dict[str, Any]:
+        self._task_dispatcher.reconcile()
         durable = self.storage.get_research_job(job_id)
         with self._jobs_lock:
             job = self._jobs.get(job_id)
@@ -2669,6 +2672,9 @@ class AppService:
             current = self._jobs.get(job_id)
             if current is not None and current.revision >= snapshot.get("revision", 0):
                 snapshot = current.visible_snapshot()
+        if (durable and snapshot.get("state") in {"running", "queued"}
+                and durable.get("state") in {"cancelling", "cancelled", "interrupted"}):
+            snapshot = durable
         if snapshot.get("state") in {"completed", "failed", "cancelled", "waiting_input", "interrupted"}:
             # The worker can commit a new checkpoint while the model read
             # model above is loading. Recheck durable release, not a stale
@@ -2712,10 +2718,8 @@ class AppService:
         return self.get_research_status(job_id)
 
     def cancel_research(self, job_id: str) -> dict[str, Any]:
-        with self._jobs_lock:
-            local_active = self._jobs.get(job_id)
-            local_active = local_active is not None and local_active.state in {"running", "cancelling"}
-        cancelled = None if local_active else self.storage.cancel_waiting_research_job(job_id)
+        self._task_dispatcher.reconcile()
+        cancelled = self.storage.cancel_waiting_research_job(job_id)
         if cancelled is not None:
             with self._jobs_lock:
                 self._jobs.pop(job_id, None)
@@ -2723,40 +2727,30 @@ class AppService:
             return cancelled
         with self._jobs_lock:
             job = self._jobs.get(job_id)
-            if job is None:
-                # A different live sidecar owns it. Persist a request that its
-                # cancel probe observes; never claim that foreign workers exited.
-                record = self.storage.get_research_job(job_id)
-                if record is None:
-                    raise KeyError("research job not found")
-                if record["state"] in {"completed", "failed", "cancelled"}:
-                    return record
-                record.update(cancel_requested=True, state="cancelling", revision=record.get("revision", 0) + 1)
-                self.storage.save_research_job(record)
-                return record
-            job.cancel_event.set()
-            job.revision += 1
-            if job.vision_approval_pending:
-                # Wake an approval waiter immediately; the callback checks the
-                # cancellation flag before allowing any upload.
-                job.vision_approval_event.set()
-            if job.state in {"queued", "running"}:
+            if job is not None and job.terminal_write_revision is not None:
+                # Status readers can see an earlier checkpoint until commit.
+                # Never write that presentation snapshot back as a cancel.
+                return job.visible_snapshot()
+            if job is not None and job.state in {"queued", "running"}:
+                job.cancel_event.set()
+                if job.vision_approval_pending:
+                    job.vision_approval_event.set()
+                job.revision += 1
                 job.generation += 1
                 job.state = "cancelling"
                 job.cancel_requested = True
                 job.stage = "cancelling"
-                job.message = _ui_message(
-                    job.ui_language,
-                    "Stopping unfinished agents…",
-                    "正在停止未完成的 Agent…",
-                    "正在停止未完成的 Agent…",
-                )
+                job.message = translate("正在停止未完成的研究任务", job.ui_language)
                 for agent_id, state in list(job.agent_states.items()):
                     if state in {"queued", "running"}:
                         job.agent_states[agent_id] = "cancelled"
-            snapshot = job.visible_snapshot()
-        self.storage.save_research_job(snapshot)
-        return snapshot
+            local = job.visible_snapshot() if job is not None else None
+        durable = self.storage.request_running_research_cancellation(job_id)
+        if durable is not None:
+            return durable
+        if local is not None:
+            return local
+        raise KeyError("research job not found")
 
     def vision_decision(self, job_id: str, approved: bool, *, expected_revision: int | None = None,
                         plan_id: str | None = None) -> dict[str, Any]:

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,6 +148,7 @@ impl ModelGateway {
             .collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn generate(
         &self,
         configured_model_id: &str,
@@ -679,6 +680,7 @@ impl ModelGateway {
         }
     }
 
+    #[cfg(test)]
     fn post_text(
         &self, client: &Client, url: &reqwest::Url, payload: &mut Value,
         secret: Option<&str>, provider_id: &str,
@@ -1067,6 +1069,7 @@ impl ModelGateway {
             }
         }
     }
+    #[cfg(test)]
     pub(crate) fn test_model(
         &self,
         configured_model_id: &str,
@@ -1554,6 +1557,7 @@ fn health_status_for_error(code: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn endpoint_url(base: &str, path: &str) -> Result<reqwest::Url, GatewayError> {
     crate::connection_contract::request_url(base,path).map_err(|_| {
         GatewayError::new(
@@ -1853,6 +1857,7 @@ fn parse_retry_after_seconds(value: &str) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
 fn response_format_is_unsupported(error: &GatewayError) -> bool {
     error.code == "MODEL_RESPONSE_FORMAT_UNSUPPORTED"
         && matches!(error.http_status, Some(400) | Some(422))
@@ -2079,6 +2084,7 @@ fn validate_output_token_budget(max_output_tokens: Option<u32>) -> Result<(), Ga
     }
 }
 
+#[cfg(test)]
 fn run_cli_request(request: GatewayCliRequest) -> Result<GatewayGenerateResult, GatewayError> {
     run_cli_request_with_events(request, None)
 }

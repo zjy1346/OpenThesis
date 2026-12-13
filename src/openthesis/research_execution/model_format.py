@@ -213,6 +213,16 @@ class ModelFormatRecovery:
         fields = repairable_fields(proof, request.output_contract) if field_repair else ()
         claim_contract = request.claim_repair_contract if claim_repair else None
         claim_plan = claim_contract.plan(proof) if claim_contract is not None and isinstance(proof, dict) else None
+        if (output_repair
+                and getattr(request, "protocol_repair_scope", "none") != "single-item"):
+            # The pre-existing larger-budget continuation remains available
+            # only for a received empty/invalid cutoff with its recorded,
+            # strictly larger output allowance. Other full-response retries
+            # require an explicit one-item host scope.
+            from .model import _empty_length_recovery_budget
+            if _empty_length_recovery_budget(proof, request) is None:
+                raise ProviderError("A whole-response protocol repair needs an explicitly bounded request",
+                                    code="MODEL_OUTPUT_NO_SAFE_CONTINUATION")
         expected_state = "candidate" if candidate_repair else "rejected"
         if (original is None or original["state"] != expected_state or proof is None
                 or output_repair and not repairable_output(proof) or field_repair and not fields

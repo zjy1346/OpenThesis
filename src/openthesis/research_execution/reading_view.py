@@ -26,7 +26,7 @@ _READERS = {"quantitative_facts": "financial-analyst", "business_disclosures": "
             "risk_disclosures": "source-risk-analysis", "other_disclosures": "business-analyst/source-risk-analysis"}
 
 
-def reading_manifest(routed, *, readers=(), stages=()):
+def reading_manifest(routed, *, readers=(), stages=(), check_cancelled=None):
     """Frozen source responsibility, not a model's assertion that it has read.
 
     Unknown/custom graphs keep an actual available reader. Multi-topic sources
@@ -44,7 +44,9 @@ def reading_manifest(routed, *, readers=(), stages=()):
     rows = []
     from ..research_materials import TOPIC_PARTITION, usable_disclosure
     for topic, records in routed.get("evidence_partitions", {}).items():
-        for record in records:
+        for index, record in enumerate(records):
+            if check_cancelled is not None and index % 64 == 0:
+                check_cancelled()
             if not isinstance(record, dict):
                 continue
             identity = record.get("evidence_id")

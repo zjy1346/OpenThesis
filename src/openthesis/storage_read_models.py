@@ -44,7 +44,7 @@ def research_diagnostic_snapshot(store, run_id):
         try:
             from .application.reports import artifacts_for_report_projection
             from .financial_metric_policy import project_metric_artifacts
-            from .report_readiness import readiness_for_report_artifact
+            from .report_readiness import REQUIRED_REPORT_SECTIONS, readiness_for_report_artifact
             from .report_revisions import resolve_report_artifact
             from .storage_report_reads import read_snapshot
             snapshot = read_snapshot(db, run_id)
@@ -69,7 +69,8 @@ def research_diagnostic_snapshot(store, run_id):
                     "state": token(readiness.get("state")),
                     "complete": readiness.get("complete") if type(readiness.get("complete")) is bool else None,
                     "verification_passed": verification.get("passed") if type(verification.get("passed")) is bool else None,
-                    "missing_sections": [key for key in readiness.get("missing_sections", ()) if token(key)],
+                    "missing_sections": [key for key in readiness.get("missing_sections", ())
+                                         if key in REQUIRED_REPORT_SECTIONS],
                     "missing_stages": list(missing_stages),
                     "first_blocking_stage": missing_stages[0] if missing_stages else None,
                     "research_obligations_by_state": obligation_states,

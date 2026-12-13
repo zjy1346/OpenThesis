@@ -626,6 +626,14 @@ class OfficialFinancialPreparer:
             if generation.endswith(_FINANCIAL_MAPPING_GENERATION_MARKER):
                 continue
             facts = by_accession.get(filing.accession_number, ())
+            # Old generations may retain neither the numbered annual cost
+            # row nor the Q3 restatement summary, even with verified revenue.
+            if (subject.market == "CN_A" and filing.fiscal_period in {"FY", "Q3"}
+                    and generation and any(fact.get("concept") == "revenue"
+                        and fact.get("end_date") == filing.period_end
+                        and fact.get("scope") == "consolidated" for fact in facts)):
+                pending.add(filing.accession_number)
+                continue
             if any(
                 fact.get("concept") in {"cost_of_revenue", "total_operating_cost"}
                 or any(cost_row_mentions(fact.get(field, ""))

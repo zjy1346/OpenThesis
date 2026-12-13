@@ -250,10 +250,33 @@ def document_processing_outcome(filing: FilingDocument, dataset: FinancialDatase
     roles = sorted({group.role for group in bound_groups if group.role})
     failures = [item for item in (*collection.source_failures, *dataset.source_failures)
                 if item.document_id == filing.document_id and item.accession_number == filing.accession_number]
+    # Interim statements compare flows with last year's corresponding period
+    # and balance-sheet stocks with the prior year end. Neither comparator
+    # should be expected to repeat the other statement's columns.
+    verified_interim = {
+        group.identity[3:] for group in bound_groups
+        if filing.fiscal_period in {"Q1", "Q2", "H1", "Q3", "Q4"}
+        and group.role == "target" and group.status == "VERIFIED"
+        and group.identity[1:3] == (filing.period_end, filing.fiscal_period)
+        and group.accepted and not group.quarantined
+    }
+
+    def split_comparator(group):
+        end, period = group.identity[1:3]
+        if (group.role != "comparator" or group.identity[3:] not in verified_interim
+                or not end or end >= filing.period_end or not group.accepted or group.quarantined):
+            return False
+        statements = {fact.statement for fact in group.accepted} - {"summary"}
+        if period == "FY":
+            return statements == {"balance_sheet"}
+        return period == filing.fiscal_period and statements == {"income_statement", "cash_flow"}
+
     def document_issues(group):
         observed = [fact for fact in (*group.accepted, *group.quarantined) if fact.fact_id in candidate_ids]
         supplemental = (group.role != "target" or group.identity[1] < filing.period_end) and observed and all(
             fact.statement not in {"income_statement", "balance_sheet", "cash_flow"} for fact in observed)
+        split = split_comparator(group)
+        absent = ({"income_statement", "cash_flow"} if group.identity[2] == "FY" else {"balance_sheet"})
         for code in group.issues:
             # A summary may legitimately disclose only a third-year ROE. Its
             # absence of full third-year statements is a planner coverage gap,
@@ -261,6 +284,14 @@ def document_processing_outcome(filing: FilingDocument, dataset: FinancialDatase
             if supplemental and (str(code).endswith("_core_missing") or str(code).startswith("required_profile_missing:")
                                  or code in {"core_coverage_insufficient", "compiler_incomplete_profile"}):
                 continue
+            if split:
+                if code in {"core_coverage_insufficient", "compiler_incomplete_profile"}:
+                    continue
+                if code in {f"{statement}_core_missing" for statement in absent}:
+                    continue
+                if str(code).startswith("required_profile_missing:") and all(
+                        STATEMENT_FOR.get(concept) in absent for concept in str(code).split(":", 1)[1].split(",")):
+                    continue
             yield str(code)
     codes = sorted({code for group in bound_groups for code in document_issues(group)}
                    | {item.code for item in failures}

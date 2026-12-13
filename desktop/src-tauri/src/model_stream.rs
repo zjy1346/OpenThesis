@@ -122,6 +122,7 @@ impl ProviderStreamDecoder {
         self.completed
     }
 
+    #[cfg(test)]
     pub(crate) fn with_reasoning_fields(mut self, fields: &[&'static str]) -> Self {
         self.reasoning_fields = Some(fields.to_vec());
         self

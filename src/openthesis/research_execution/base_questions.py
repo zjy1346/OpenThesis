@@ -3,7 +3,7 @@ from collections import defaultdict
 import math
 import re
 
-from ..financial_comparatives import comparison_binding
+from ..financial_comparatives import capital_expenditure_context, comparison_binding
 from ..research_materials import TOPIC_PARTITION, usable_disclosure
 from .compiled_prompt import encode_prompt
 from .reference_aliases import encode_references, reference_aliases, supplied_bindings
@@ -15,6 +15,17 @@ OPERATING = {"revenue", "total_operating_revenue", "cost_of_revenue", "gross_pro
 BALANCE = {"assets", "liabilities", "cash_and_equivalents", "accounts_receivable", "inventory",
            "short_term_debt", "long_term_debt", "finance_interest_income", "finance_interest_expense"}
 CAPITAL = {"capital_expenditure", "share_repurchase", "shareholder_dividends_paid"}
+CAPEX_VERSION_RULE = (
+    " Capital expenditure has two disclosed prior-period values. Identify the same-filing comparative "
+    "column and the earlier original separately with their own source IDs. Their difference is unresolved. "
+    "Do not select either for growth or a free cash flow comparison. Annual figures cover a different period. "
+    "This cash flow line alone cannot establish total capital allocation, dividends or buyback terms."
+)
+CLAIM_CONFIDENCE = (
+    "Include confidence in every claim: your own confidence in that particular statement as a JSON number "
+    "from 0 to 1, or null if you cannot assess it. Do not copy example scores. "
+    "This is separate from verification and scenario probability."
+)
 QUESTIONS = {
     "business-analyst": "Which products, customers or competitive changes explain this issuer’s operating results? What would challenge that explanation?",
     "financial-analyst": "How did earnings and cash generation change over comparable periods? Which disclosed driver or balance-sheet risk qualifies the conclusion?",
@@ -102,6 +113,24 @@ def _topic(row):
     return TOPIC_PARTITION.get(str(row.get("topic") or row.get("title", "").split(" · ")[-1]), "other_disclosures")
 
 
+def _capital_sources(current, rows, evidence):
+    """Keep a comparison set atomic when the physical evidence is incomplete."""
+    context = capital_expenditure_context(current, rows)
+    if not context:
+        return {}
+    fields = ("concept", "company_cik", "currency", "unit", "scope", "value", "start_date", "end_date",
+              "fiscal_period", "accession_number", "source_url", "source_page", "validation_status")
+    for role, fact in [("current", current), *context.items()]:
+        matches = [r for r in evidence if r.get("evidence_id") == "fact:" + fact["fact_id"]]
+        if (len(matches) != 1 or matches[0].get("kind") != "financial_fact"
+                or any(matches[0].get(k) != fact.get(k) for k in fields)):
+            if role == "annual_context":
+                context.pop(role)
+            else:
+                return {}
+    return context
+
+
 def first_reading(context, role):
     from .compact_official import QUESTION_TERMS, question_source_priority
     facts = context.get("facts", ())
@@ -122,9 +151,17 @@ def first_reading(context, role):
         for row in [*ordered[:1], *([latest_annual] if latest_annual and concept in recurring else [])]:
             selected[row["fact_id"]] = row
             comparison = comparison_binding(row, rows)
+            if concept == "capital_expenditure" and comparison.status == "conflict":
+                for basis, version in _capital_sources(row, rows, context.get("evidence", ())).items():
+                    selected[version["fact_id"]] = {**version, "comparison_basis": basis,
+                        "comparison_status": "separate_period" if basis == "annual_context" else "unresolved_restatement"}
             if comparison.status == "available":
                 prior = next((r for r in rows if r["fact_id"] == comparison.prior_fact_id), None)
                 if prior:
+                    if comparison.reason == "common_control_restatement":
+                        proof = row["restatement"]
+                        prior = {**prior, "comparison_basis": proof["basis"],
+                                 "comparison_source_pages": [proof["table_page"], proof["reason_page"]]}
                     selected[prior["fact_id"]] = prior
         if role == "business-analyst" and concept == "revenue":
             segments = sorted((r for r in rows if r.get("dimensions")), key=lambda r: str(r.get("end_date")), reverse=True)
@@ -183,7 +220,8 @@ def _physical_sources(context):
         identity = "fact:" + row["fact_id"]
         source = originals.get(identity, {})
         fields = ("source_url", "document_id", "source_page", "locator", "start_date", "end_date", "fiscal_period", "fiscal_year",
-                  "scope", "dimensions", "fact_id", "concept", "value", "unit", "currency", "usage_status", "revision")
+                  "scope", "dimensions", "fact_id", "concept", "value", "unit", "currency", "usage_status", "revision",
+                  "comparison_basis", "comparison_source_pages", "comparison_status")
         merged = {**source, **row}
         facts.append(with_document({**{k: merged[k] for k in fields if merged.get(k) not in (None, "", {})},
                                     "evidence_id": identity}))
@@ -220,7 +258,7 @@ def _valuation_explanation_materials(context, sources):
 def question_prompt(context_json, role, language, contract):
     sources = _physical_sources(read_source_context(context_json))
     section = contract["duties"][role]["sections"][0]
-    premise = {"claim_id": "c1", "section_id": section, "kind": "source_quote",
+    premise = {"claim_id": "c1", "section_id": section, "kind": "source_quote", "confidence": 0.91,
                "text": "<one complete sentence copied exactly from the cited page>",
                "evidence_ids": ["<that page's source ID>"]}
     if role == "financial-analyst":
@@ -246,9 +284,11 @@ def question_prompt(context_json, role, language, contract):
             "claims array per duty for all its sections, with a unique ID for each claim. In each duty's "
             "claims include one complete sentence quoted from that duty's cited page, or a single observed fact with "
             "concept, value, unit, end_date and its one financial evidence ID. Put comparison-period amounts in a "
-            "separate fact claim per original row. Keep the comparison itself in the inference. Return only JSON.",
+            "separate fact claim per original row. Keep the comparison itself in the inference. "
+            "For each section, state one source-supported observation before the limitation. Put them in separate "
+            "sentences. Cite only claims that belong to that section. Return only JSON.",
         "output_example": {"assigned_role_outputs": {role: {"claims": [premise,
-            {"claim_id": "c2", "section_id": section, "kind": "inference",
+            {"claim_id": "c2", "section_id": section, "kind": "inference", "confidence": 0.64,
              "text": "<one short source-bound judgment>", "evidence_ids": ["<source ID>"]}],
              section: {"summary": "<same judgment>", "claim_ids": ["c1", "c2"],
                                                       "evidence_ids": ["<source ID>"]}}}},
@@ -330,7 +370,7 @@ def downstream_prompt(context_json, agent, language, prior):
             payload["task_instructions"] = (
                 "Answer only target_fields, directly at the JSON root, with one concise judgment and its limitation "
                 "per field. Cite the relevant original document page or locator through its evidence_ids. Keep each "
-                "field's supporting claims separate with claim_id, section_id, kind, text and evidence_ids. "
+                "field's supporting claims separate with claim_id, section_id, kind, text, confidence and evidence_ids. "
                 "Use verification_gaps when supplied. Do not repeat financial statement figures or previously "
                 "delivered sections. Return JSON immediately.")
             if set(sections) & _VALUATION_EXPLANATION_FIELDS:
@@ -341,7 +381,7 @@ def downstream_prompt(context_json, agent, language, prior):
                 "assembled by the host. Lead with the investor judgment, the strongest contrary case, a test that would invalidate "
                 "the thesis and a measurable next-period signal. Identify each inference, cite its supporting original in evidence_ids, "
                 "and explain its limitation. Return section objects directly at the JSON root. Each has summary and evidence_ids. "
-                "In root claims give claim_id, section_id, kind, text and evidence_ids. Cite a short verbatim source quote separately "
+                "In root claims give claim_id, section_id, kind, text, confidence and evidence_ids. Cite a short verbatim source quote separately "
                 "from the inference. Use bear, base and bull objects under scenarios when requested. Explain which disclosures "
                 "you actually used in evidence_and_methodology. Write open questions as questions. Write monitoring signals "
                 "as future checks on specific operating metrics. Separate each from historical facts. The host renders historical "
@@ -355,7 +395,7 @@ def downstream_prompt(context_json, agent, language, prior):
                 "Do not infer a premise from an unavailable original.")
             payload["factual_claim_format"] = ("Ground at least one key judgment in an individual observed financial row. "
                 "In root claims return its concept, exact value, unit, end_date and that row's evidence_id alongside "
-                "claim_id, section_id, kind=fact and a short description of that observation. Keep the interpretation "
+                "claim_id, section_id, confidence, kind=fact and a short description of that observation. Keep the interpretation "
                 "separate. For a source_quote use the complete original sentence in text, without a label, and the ID "
                 "of its own page. For a claim spanning several pages cite the page for each factual premise.")
         if "scenarios" in sections:
@@ -377,7 +417,7 @@ def downstream_prompt(context_json, agent, language, prior):
             "qualitative operating assumption, its observable consequence and its original evidence_ids. "
             "Put numerical forecasts outside those sentences and omit them unless the inputs support them. "
             "Return assigned_role_outputs keyed by duty ID. Put each requested section directly inside its duty with summary, "
-            "evidence_ids and a short judgment. In each duty use a claims array of {claim_id,section_id,kind,text,evidence_ids}. "
+            "evidence_ids and a short judgment. In each duty use a claims array of {claim_id,section_id,kind,text,confidence,evidence_ids}. "
             "For source-risk-analysis, choose one limitation affecting an actual conclusion. In that duty's claims array "
             "give a source_quote containing one complete sentence copied from a supplied risk or audit disclosure and "
             "its disclosure evidence_id. Separately explain in source_risk_review what that passage limits, cite the "
@@ -404,6 +444,10 @@ def downstream_prompt(context_json, agent, language, prior):
 
 
 def _encode(payload, context_json):
+    payload = {**payload, "task_instructions": payload["task_instructions"] + " " + CLAIM_CONFIDENCE}
+    if any(row.get("comparison_status") == "unresolved_restatement"
+           for row in payload["research_context"]["accepted_facts"]):
+        payload["task_instructions"] += CAPEX_VERSION_RULE
     aliases = reference_aliases(context_json)
     encoded = encode_references(payload, aliases)
     if payload.get("sectional_delivery"):
@@ -512,7 +556,9 @@ def followup(original, fields, partitions):
         "Write one concise judgment and one concrete limitation. Cite the supplied original in evidence_ids. "
         "In claims separate a short exact disclosure quotation from your own inference; give each its evidence_ids. "
         "Use only comparable periods. No new calculations.")
+    if any(row.get("comparison_status") == "unresolved_restatement" for row in facts):
+        acceptance += CAPEX_VERSION_RULE
     return {"output_language": original["output_language"], "target_fields": list(fields),
             "research_context": {"company": context["company"], "accepted_facts": facts, "evidence_partitions": sources,
                                  "original_documents": {k: v for k, v in context.get("original_documents", {}).items() if k in documents}},
-            "acceptance": acceptance}
+            "acceptance": acceptance + " " + CLAIM_CONFIDENCE}

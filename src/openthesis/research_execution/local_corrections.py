@@ -125,7 +125,10 @@ def local_corrections(candidate, sources, language):
         replacement = changed & {"value", "unit", "currency", "unit_scale"}
         if replacement and display is None and any(claim.get(key) not in (None, "") for key in replacement):
             return deepcopy(claim)
-        result = {**deepcopy(claim), **patch}
+        # A patch is assembled from sets of eligible field names. Its
+        # insertion order reaches the next stage's exact wire digest, so a
+        # new process must append the same fields in the same order.
+        result = {**deepcopy(claim), **{key: patch[key] for key in sorted(patch)}}
         if display and (replacement or not claim.get("text") or kind == "calculation"):
             result["text"] = display
             result.pop("conclusion", None)

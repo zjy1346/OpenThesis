@@ -88,6 +88,7 @@ def build_financial_profile(
     reporting_currency: str = "",
     *,
     selected_filings: Sequence[FilingDocument] = (),
+    source_evidence: Sequence[EvidenceRef] = (),
     manifests: Sequence[Any] = (),
     requested_annual_count: int | None = None,
     research_as_of: str | None = None,
@@ -135,6 +136,9 @@ def build_financial_profile(
              or fact.fact_id in independently_accepted)
     )
     fact_dicts = tuple(fact.to_dict() for fact in accepted)
+    if source_evidence:
+        from .financial_sources.restatement import bind_restatements
+        bind_restatements(fact_dicts, selected_filings, source_evidence)
 
     period_rows: dict[tuple[str, str, str], dict[str, Any]] = {}
     for filing in selected_filings:
@@ -371,7 +375,7 @@ def build_financial_profile(
         "research_as_of": research_as_of or (max(research_dates) if research_dates else None),
     }
     from .financial_comparatives import build_comparison_bindings
-    comparison_bindings = tuple(item.to_dict() for item in build_comparison_bindings(accepted))
+    comparison_bindings = tuple(item.to_dict() for item in build_comparison_bindings(fact_dicts))
     period_coverage["comparison_bindings"] = comparison_bindings
     statuses = {group.validation.status for group in groups}
     has_missing_periods = any(item["status"] == "no_facts" for item in period_continuity)

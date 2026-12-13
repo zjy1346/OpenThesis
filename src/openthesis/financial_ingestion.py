@@ -90,7 +90,7 @@ from .financial_statement_identity import STATEMENT_MAPPING_VERSION, needs_state
 from .financial_taxonomy import (
     FINANCIAL_LABEL_ALIASES, FINANCIAL_MAPPING_VERSION, cost_row_alias_conflicts,
     is_profit_attribution_heading,
-    cost_row_concept, cost_row_mentions,
+    cost_row_concept, cost_row_mentions, cost_row_reduction_prefix_is_valid,
     balance_component_row_concept,
     cash_flow_total_label_matches, comprehensive_income_row_concept,
     liability_total_label_matches,
@@ -1267,9 +1267,9 @@ def _vertical_date_header_cells(rows: Sequence[PdfRowAST], index: int) -> tuple[
         if year is None or index + 1 >= len(rows):
             result.append(cell)
             continue
-        below = rows[index + 1]
         restatement = [
-            part for part in below.cells if 0 <= part.top - cell.bottom <= 15
+            part for below in rows[index + 1:index + 3] for part in below.cells
+            if 0 <= part.top - cell.bottom <= 15
             and min(cell.x1, part.x1) > max(cell.x0, part.x0)
             and re.fullmatch(r"\s*[（(](?:经重述|經重述|经重列|經重列|restated)[）)]\s*", part.text, re.I)
         ]
@@ -1278,7 +1278,7 @@ def _vertical_date_header_cells(rows: Sequence[PdfRowAST], index: int) -> tuple[
             result.append(PdfCellAST(cell.text.strip() + tail.text.strip(),
                 cell.x0, cell.top, cell.x1, tail.bottom))
             continue
-        tails = [part for part in below.cells
+        tails = [part for below in rows[index + 1:index + 3] for part in below.cells
             if 0 <= part.top - cell.bottom <= 12
             and min(cell.x1, part.x1) > max(cell.x0, part.x0)
             and re.fullmatch(r"\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*(?:止)?\s*", part.text)]
@@ -1286,8 +1286,14 @@ def _vertical_date_header_cells(rows: Sequence[PdfRowAST], index: int) -> tuple[
             tail = tails[0]
             literal = cell.text.strip() + tail.text.strip()
             if _period_header_bounds(literal)[1]:
+                markers = [part for below in rows[index + 2:index + 5] for part in below.cells
+                    if 0 <= part.top - tail.bottom <= 12
+                    and min(cell.x1, part.x1) > max(cell.x0, part.x0)
+                    and re.fullmatch(r"\s*[（(](?:经重述|經重述|经重列|經重列|restated)[）)]\s*", part.text, re.I)]
+                if len(markers) == 1:
+                    literal += markers[0].text.strip()
                 result.append(PdfCellAST(literal, min(cell.x0, tail.x0), cell.top,
-                    max(cell.x1, tail.x1), tail.bottom))
+                    max(cell.x1, tail.x1), markers[0].bottom if len(markers) == 1 else tail.bottom))
                 continue
         result.append(cell)
     return tuple(result)
@@ -1304,6 +1310,8 @@ def _period_columns(
     source_headers_by_year: dict[int, str] = {}
     header_rank_by_year: dict[int, int] = {}
     period_bounds_by_year: dict[int, tuple[str, str, str]] = {}
+    stacked_headers: list[tuple[int, int, float, str]] = []
+    in_header = True
     all_text = " ".join(row.text for row in rows)
     global_scale, _ = _unit_scale(all_text, rules)
     unit_cells: list[tuple[float, str, PdfCellAST]] = []
@@ -1399,6 +1407,13 @@ def _period_columns(
                 header_rank_by_year[year] = rank
                 headers_by_year[year] = header
                 period_bounds_by_year[year] = candidate_bounds
+        if in_header and row_index < 12:
+            if (len(by_year) == 1 and all(re.fullmatch(
+                    r"项目|附注|20\d\d年", re.sub(r"\s+", "", cell.text)) for cell in row.cells)):
+                year, (_, center, header) = next(iter(by_year.items()))
+                stacked_headers.append((row_index, year, center, header))
+            elif sum(_parse_number(cell.text) is not None for cell in row.cells) >= 2:
+                in_header = False
         candidates = sorted(
             ((year, value[1]) for year, value in by_year.items()),
             key=lambda item: item[1],
@@ -1443,6 +1458,17 @@ def _period_columns(
                     if standalone_year and header_anchor:
                         fallback = candidates
     candidates = dual or fallback
+    # A raised year above a restatement caption may sit on a separate
+    # baseline. Do not pair arbitrary dates from other rows or page titles.
+    if dual is None and len(stacked_headers) == 2:
+        (i, first, x, label), (j, second, y, other) = stacked_headers
+        captions = re.sub(r"\s+", "", "".join(row.text for row in rows[i:j+2]))
+        if (j == i + 1 and abs(rows[j].top - rows[i].top) <= 15 and abs(x - y) >= 40
+                and abs(first - second) == 1 and "项目" in captions
+                and bool(_period_header_bounds(label)[1]) == bool(_period_header_bounds(other)[1])):
+            candidates = sorted(((first, x), (second, y)), key=lambda item: item[1])
+            dual_row_index = j
+            source_headers_by_year.update({first: label, second: other})
     if dual is None and set(relative_headers) == {'current', 'prior'}:
         candidates = [(0, center) for _role, (center, _header) in
                       sorted(relative_headers.items(), key=lambda item: item[1][0])]
@@ -5797,7 +5823,9 @@ class FinancialIngestionEngine:
             for ref in checkpoint.evidence:
                 refs.setdefault(ref.evidence_id, ref)
         from .financial_sources.companion_currency import original_basis_refs
-        for ref in original_basis_refs(company, filing, document_context):
+        from .financial_sources.restatement import restatement_refs
+        for ref in (*original_basis_refs(company, filing, document_context),
+                    *restatement_refs(company, filing, document_context)):
             refs.setdefault(ref.evidence_id, ref)
         observation["completed_page_count"] = len({
             page for checkpoint in checkpoints for page in checkpoint.window.pages
@@ -6644,8 +6672,7 @@ class FinancialIngestionEngine:
                                     and any("\u4e00" <= char <= "\u9fff" for char in prefix[-1:])
                                     and not numbered_prefix
                                     and not roe_prefix
-                                    and not (prefix == "减" and concept in {"cost_of_revenue", "total_operating_cost"}
-                                        and row_cost_concept == concept)
+                                    and not cost_row_reduction_prefix_is_valid(prefix, compact, concept)
                                     and not (prefix == "其中" and (
                                         concept == "revenue" or (
                                             concept in {"cost_of_revenue", "total_operating_cost"}

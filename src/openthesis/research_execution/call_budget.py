@@ -71,7 +71,11 @@ def plan_workload(rows):
     return {"max_calls": len(rows) + 2,
         "max_input_estimate": sum(row["input_estimate"] for row in rows) + sum(row.get("repair_input_estimate", row["input_estimate"]) for row in repairs),
         "max_output_tokens": sum(row["output_limit"] for row in rows) + sum(min(4096, row["output_limit"]) for row in repairs)}
-SCHEMA_STATEMENTS = (
+
+
+# These two ledgers were added after the v21 startup marker was shipped.
+# Reuse exactly the same DDL when upgrading a database with that marker.
+BASE_PROGRESS_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS model_base_progress (
         run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
         stage_id TEXT NOT NULL, generation INTEGER NOT NULL, accepted_nodes INTEGER NOT NULL,
@@ -80,6 +84,9 @@ SCHEMA_STATEMENTS = (
         run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
         route TEXT NOT NULL, request_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
         PRIMARY KEY(request_id,attempt_id))""",
+)
+
+SCHEMA_STATEMENTS = BASE_PROGRESS_SCHEMA + (
     """CREATE TABLE IF NOT EXISTS model_work_items (
         run_id TEXT NOT NULL, work_digest TEXT NOT NULL, request_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
         work_json TEXT NOT NULL, PRIMARY KEY(run_id,work_digest),

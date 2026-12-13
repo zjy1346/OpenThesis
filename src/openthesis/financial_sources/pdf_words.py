@@ -70,6 +70,42 @@ def _split_period_headers(page, word):
     return None
 
 
+def _join_touching_comparator_digits(page, words):
+    """Ignore overprinted padding that splits the first thousands group.
+
+    Adjacent table columns and note numbers must remain separate. Require a
+    complete left amount, an uninterrupted run of actual numeric glyphs on
+    the right, and PDF whitespace painted over those same glyphs.
+    """
+    result = []
+    for word in words:
+        if (len(result) >= 2 and re.fullmatch(r"\d{1,2}(?:,\d{3}){2,}(?:\.\d+)?", word["text"])
+                and re.fullmatch(r"\d", result[-1]["text"])):
+            start = len(result)
+            while start and re.fullmatch(r"\d", result[start - 1]["text"]):
+                start -= 1
+            parts = result[start:] + [word]
+            literal = "".join(item["text"] for item in parts)
+            if (start and re.fullmatch(r"\d{3}(?:,\d{3}){2,}(?:\.\d+)?", literal)
+                    and re.fullmatch(r"\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?", result[start - 1]["text"])
+                    and abs(result[start - 1]["top"] - word["top"]) <= .5
+                    and parts[0]["x0"] - result[start - 1]["x1"] >= 3
+                    and all(abs(a["x1"] - b["x0"]) < .1 and abs(a["top"] - b["top"]) < .1
+                            and abs(a["bottom"] - b["bottom"]) < .1 for a, b in zip(parts, parts[1:]))):
+                ink = [c for c in getattr(page, "chars", ())
+                       if parts[0]["x0"] - .01 <= c["x0"] and c["x1"] <= word["x1"] + .01
+                       and abs(c["top"] - word["top"]) < .1]
+                digits = sorted((c for c in ink if c["text"].strip()), key=lambda c: c["x0"])
+                if (any(c["text"] == " " and c["x0"] < parts[0]["x1"] for c in ink)
+                        and "".join(c["text"] for c in digits) == literal
+                        and len({c.get("fontname") for c in digits}) == 1
+                        and all(-.25 < b["x0"] - a["x1"] < .1 for a, b in zip(digits, digits[1:]))):
+                    result[start:] = [glyph_word(word, literal, digits)]
+                    continue
+        result.append(word)
+    return result
+
+
 def statement_page_words(page):
     from .ruled_amounts import split_ruled_amount_word
 
@@ -89,4 +125,4 @@ def statement_page_words(page):
     for word in words:
         pieces = _split_period_headers(page, word) or split_ruled_amount_word(page, word)
         result.extend(pieces or (word,))
-    return result
+    return _join_touching_comparator_digits(page, result)

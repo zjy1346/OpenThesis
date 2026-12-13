@@ -200,11 +200,13 @@ class FinancialAdmission:
         # role semantics as compiler validations; it is produced once here.
         group_validations = tuple(getattr(canonical, "group_validations", ()) or ())
         canonical_manifests = tuple(manifests or getattr(canonical, "manifests", ()) or ())
+        source_evidence = tuple(evidence or getattr(canonical, "evidence", ()) or ())
         profile = build_financial_profile(
             facts,
             group_validations,
             subject.reporting_currency,
             selected_filings=selected_filings,
+            source_evidence=source_evidence,
             manifests=canonical_manifests,
             requested_annual_count=requested_annual_count,
             research_as_of=research_as_of,
@@ -218,7 +220,7 @@ class FinancialAdmission:
         profile = replace(profile, disclosure_facts=tuple(
             getattr(canonical, "supplemental_facts", ()) or ()),
             repair_observations=tuple(repair_observations_from_canonical(canonical)),
-            source_evidence=tuple(evidence or getattr(canonical, "evidence", ()) or ()))
+            source_evidence=source_evidence)
         capabilities = dict(getattr(canonical, "capabilities", {}) or {})
         growth_fields = (
             "revenue_growth", "operating_income_growth", "net_income_growth", "parent_net_income_growth",
@@ -265,10 +267,11 @@ class FinancialAdmission:
             capabilities, profile, facts, diagnostics, source_document_count,
             bool(quarantined_facts),
         )
+        projected = {row["fact_id"]: row for row in profile.fact_dicts if row.get("restatement")}
         return FinancialResearchView(
             facts=facts,
             quarantined_facts=quarantined_facts,
-            fact_dicts=tuple(item.to_dict() for item in facts),
+            fact_dicts=tuple(projected.get(item.fact_id) or item.to_dict() for item in facts),
             profile=profile,
             capabilities=tuple(sorted(capabilities.items())),
             filing_assessments=group_validations,

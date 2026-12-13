@@ -577,6 +577,7 @@ def field_repair_prompt(user_prompt: str, contract: ModelOutputContract,
     materials = repair_context(user_prompt, fields, contract_version=contract.version)
     scenario_continuation = materials.pop("_repair_route", None) == "compact-counter-analysis-scenario-v2"
     if contract.version == "official-source-question-v1" or scenario_continuation:
+        from .base_questions import CLAIM_CONFIDENCE
         groups = materials.get("research_context", {}).get("evidence_partitions", {})
         try:
             from .source_compiler import expand_record_tables
@@ -652,6 +653,8 @@ def field_repair_prompt(user_prompt: str, contract: ModelOutputContract,
                     "base": {"summary": "<one distinct conditional central driver and its next-period signal>", "evidence_ids": case_evidence},
                     "bull": {"summary": "<one distinct conditional upside driver and its next-period signal>", "evidence_ids": case_evidence},
                 }
+            for claim in value["claims"]:
+                claim["confidence"] = None
             target_shapes[field.name] = value
         constraints = [
             "section_patches must be an object keyed by the exact requested field names; do not return an array of named patches.",
@@ -674,6 +677,7 @@ def field_repair_prompt(user_prompt: str, contract: ModelOutputContract,
                 "scope and units paired and cite both rows. State missing inputs as packet gaps; omit redundant unknowns, "
                 "shared summaries and unsupported figures, horizons or probabilities.",
             ]
+        constraints.append(CLAIM_CONFIDENCE)
         return json.dumps({**materials,
             "output_shape": {"section_patches": target_shapes},
             "field_constraints": constraints},

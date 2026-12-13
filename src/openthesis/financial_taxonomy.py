@@ -9,7 +9,7 @@ from .text_normalization import canonical_search_text
 
 # Kept independent from the PDF parser contract so the cache layer can remap
 # only documents/windows whose saved rows were affected by a concept change.
-FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v4-statement-note-columns"
+FINANCIAL_MAPPING_VERSION = "financial-concept-mapping-v5-numbered-cost-rows"
 
 
 FINANCIAL_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
@@ -365,6 +365,24 @@ def cost_row_alias_conflicts(label: object, concept: str) -> bool:
         or cost_row_is_non_amount(label)
         or cost_row_concept(label) != concept
     )
+
+
+def cost_row_reduction_prefix_is_valid(
+    prefix: object, source_row: object, concept: str,
+) -> bool:
+    """Accept the accounting reduction marker after an optional row ordinal.
+
+    Positioned PDF rows may bind the label cell as ``二、减：营业成本``.
+    The generic label-prefix guard removes punctuation and then sees ``二减``.
+    Keep the exception narrow to an explicitly recognized cost row and its
+    amount concept, so it cannot admit an unrelated row.
+    """
+    if concept not in {"cost_of_revenue", "total_operating_cost"}:
+        return False
+    if cost_row_concept(source_row) != concept:
+        return False
+    normalized = normalize_financial_label(prefix)
+    return re.fullmatch(r"(?:[一二三四五六七八九十百千万亿零〇\d]+)?减", normalized) is not None
 
 
 _COST_ROW_NUMBER = re.compile(

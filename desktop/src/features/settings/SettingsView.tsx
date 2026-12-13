@@ -564,7 +564,7 @@ export function SettingsView({ language, preferences, copy, onSave }: {
               type="text"
               value={structurePythonPath}
               onChange={(event) => setStructurePythonPath(event.target.value)}
-              placeholder="C:\\Python312\\python.exe"
+              placeholder="…/python.exe"
               autoComplete="off"
               spellCheck={false}
             /></label>

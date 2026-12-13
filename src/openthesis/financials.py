@@ -1166,6 +1166,7 @@ def calculate_interim_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any
         # metric-level binding. An H1 label alone never proves a duration.
         bindings = []
         previous, comparison_selected, comparison_versions = {}, [], {}
+        restated_comparisons = {}
         for concept in values:
             current_fact = _selected_period_fact(facts, concept, year, period)
             if current_fact is None:
@@ -1177,6 +1178,13 @@ def calculate_interim_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any
                     relation="previous_year_end").to_dict())
             if binding.status == "available":
                 previous[concept] = binding.prior_value
+                if binding.reason == "common_control_restatement":
+                    restated_comparisons[concept] = {
+                        "proof": current_fact["restatement"],
+                        "current_fact_id": binding.current_fact_id,
+                        "adjusted_fact_id": binding.prior_fact_id,
+                        "versions": [item for item in facts if item.get("fact_id") in binding.candidate_fact_ids],
+                    }
                 comparison_selected.extend(item for item in facts
                     if item.get("fact_id") and item.get("fact_id") == binding.prior_fact_id)
             elif binding.status == "conflict":
@@ -1186,7 +1194,7 @@ def calculate_interim_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any
         comparison_source = ("same_filing_comparator" if any(
             item["source"] == "same_filing_comparator" for item in available)
             else "independent_historical" if available else None)
-        restatement_available = bool(comparison_versions)
+        restatement_available = bool(comparison_versions or restated_comparisons)
         results.append(
             {
                 "year": year,
@@ -1209,6 +1217,7 @@ def calculate_interim_metrics(facts: list[dict[str, Any]]) -> list[dict[str, Any
                 ],
                 "restatement_available": restatement_available,
                 "comparison_versions": comparison_versions,
+                **({"restated_comparisons": restated_comparisons} if restated_comparisons else {}),
                 "comparison_bindings": bindings,
                 **values,
                 "revenue_growth": growth_rate(revenue, previous.get("revenue")),

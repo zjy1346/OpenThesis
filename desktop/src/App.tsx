@@ -20,9 +20,9 @@ import {
 
 import { useWorkbenchSession } from "./app/useWorkbenchSession";
 import { EmptyState, LoadingState } from "./components/States";
-import { finishWindowClose, listenForWindowClose, listConfiguredModels, listResearchTasks } from "./backend";
+import { useTaskWindow } from "./app/useTaskWindow";
 import { ResearchTaskCenter } from "./features/tasks/ResearchTaskCenter";
-import type { TaskDetailActions, TaskModelChoice } from "./features/tasks/TaskDetail";
+import type { TaskDetailActions } from "./features/tasks/TaskDetail";
 import { TaskQuickPanel } from "./features/tasks/TaskQuickPanel";
 import { TaskNotices, type TaskNotice } from "./features/tasks/TaskNotices";
 import { getResearchTaskCopy } from "./features/tasks/researchTasksCopy";
@@ -39,7 +39,6 @@ import { SettingsView } from "./features/settings/SettingsView";
 import { ThesisView } from "./features/thesis/ThesisView";
 import { COPY } from "./i18n";
 import { resolveUiLanguage, setDocumentLanguage } from "./languageRegistry";
-import { modelEligibility } from "./modelEligibility";
 import type {
   Language,
   ResearchJob,
@@ -52,7 +51,6 @@ type ViewId = "workspace" | "new-research" | "history" | "theses" | "models" | "
 export default function App() {
   const [activeView, setActiveView] = useState<ViewId>("workspace");
   const [quickOpen, setQuickOpen] = useState(false);
-  const [taskModels, setTaskModels] = useState<TaskModelChoice[]>([]);
   const [submission, setSubmission] = useState<ResearchJob | "failed" | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -60,9 +58,8 @@ export default function App() {
   const [openDetailToken, setOpenDetailToken] = useState(0);
   const stageElement = useRef<HTMLElement>(null);
   const scrollPositions = useRef(new Map<string, number>());
-  const [closePrompt, setClosePrompt] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const [closeError, setCloseError] = useState("");
+  const { taskModels, closePrompt, closing, closeError, dismissClose, requestClose } =
+    useTaskWindow(activeView === "tasks", setQuickOpen);
   const closeDialog = useRef<HTMLElement | null>(null);
   const [drawerPinned, setDrawerPinned] = useState(false);
   const [drawerHovered, setDrawerHovered] = useState(false);
@@ -117,27 +114,6 @@ export default function App() {
   useLayoutEffect(() => {
     if (stageElement.current) stageElement.current.scrollTop = scrollPositions.current.get(viewScrollKey) ?? 0;
   }, [viewScrollKey, Boolean(bootstrap)]);
-
-  useEffect(() => {
-    let active = true;
-    const registered = listenForWindowClose(() => {
-      void listResearchTasks({ limit: 1 }).then((page) => {
-        if (!active) return;
-        if (Object.values(page.counts).some((count) => count > 0)) { setQuickOpen(false); setClosePrompt(true); }
-        else void finishWindowClose("exit").catch(() => setClosePrompt(true));
-      }).catch(() => { if (active) setClosePrompt(true); });
-    }).catch(() => undefined);
-    return () => { active = false; void registered.then((unlisten) => unlisten?.()); };
-  }, []);
-
-  useEffect(() => {
-    if (activeView !== "tasks") return;
-    let active = true;
-    void listConfiguredModels().then((models) => {
-      if (active) setTaskModels(models.filter((model) => modelEligibility(model, "text_chat").selectable));
-    }).catch(() => { if (active) setTaskModels([]); });
-    return () => { active = false; };
-  }, [activeView]);
 
   useEffect(() => { if (closePrompt) closeDialog.current?.querySelector<HTMLButtonElement>("button")?.focus(); }, [closePrompt]);
 
@@ -477,7 +453,7 @@ export default function App() {
       <TaskNotices notices={notices} language={language} />
       {closePrompt && <div className="task-close-backdrop"><section className="task-close-dialog" ref={closeDialog} role="dialog" aria-modal="true" aria-labelledby="task-close-title"
         onKeyDown={(event) => {
-          if (event.key === "Escape" && !closing) { event.preventDefault(); setClosePrompt(false); }
+          if (event.key === "Escape" && !closing) { event.preventDefault(); dismissClose(); }
           if (event.key === "Tab") {
             const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
             const target = event.shiftKey ? buttons.at(-1) : buttons[0];
@@ -491,14 +467,13 @@ export default function App() {
         <p>{text("Minimize keeps tasks running while the app is open. Exit stops local work and preserves progress and the queue; restart requires confirmation. A provider may still bill a request already sent.",
           "最小化后应用继续运行任务。退出会停止本地工作并保留进度和队列，重启后需确认才继续。已发送的远端请求仍可能计费。",
           "最小化後應用繼續執行任務。結束會停止本地工作並保留進度與佇列，重新啟動後需確認才繼續。已傳送的遠端請求仍可能計費。")}</p>
-        {closeError && <p role="alert">{closeError}</p>}
+        {closeError && <p role="alert">{closeError === "minimize"
+          ? text("Could not minimize this window.", "未能最小化窗口。", "未能最小化視窗。")
+          : text("Work is still stopping. Please retry or keep the app open.", "任务仍在安全收尾，请稍后重试或保留应用。", "任務仍在安全收尾，請稍後重試或保留應用。")}</p>}
         <div className="action-row task-close-actions">
-          <button className="primary-button" type="button" disabled={closing} onClick={() => { void finishWindowClose("minimize").then(() => setClosePrompt(false)).catch(() => setCloseError(text("Could not minimize this window.", "未能最小化窗口。", "未能最小化視窗。"))); }}>{text("Minimize and continue", "最小化并继续", "最小化並繼續")}</button>
-          <button className="secondary-button" type="button" disabled={closing} onClick={() => {
-            setClosing(true); setCloseError("");
-            void finishWindowClose("exit").catch(() => setCloseError(text("Work is still stopping. Please retry or keep the app open.", "任务仍在安全收尾，请稍后重试或保留应用。", "任務仍在安全收尾，請稍後重試或保留應用。"))).finally(() => setClosing(false));
-          }}>{closing ? text("Saving progress…", "正在保存进度……", "正在儲存進度……") : text("Exit and preserve progress", "退出并保留进度", "結束並保留進度")}</button>
-          <button className="secondary-button" type="button" disabled={closing} onClick={() => setClosePrompt(false)}>{text("Back to app", "返回应用", "返回應用")}</button>
+          <button className="primary-button" type="button" disabled={closing} onClick={() => void requestClose("minimize")}>{text("Minimize and continue", "最小化并继续", "最小化並繼續")}</button>
+          <button className="secondary-button" type="button" disabled={closing} onClick={() => void requestClose("exit")}>{closing ? text("Saving progress…", "正在保存进度……", "正在儲存進度……") : text("Exit and preserve progress", "退出并保留进度", "結束並保留進度")}</button>
+          <button className="secondary-button" type="button" disabled={closing} onClick={dismissClose}>{text("Back to app", "返回应用", "返回應用")}</button>
         </div>
       </section></div>}
     </div>

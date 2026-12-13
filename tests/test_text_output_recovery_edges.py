@@ -17,7 +17,10 @@ from test_model_request_journal import _journal, _registry, _store
 from test_model_stage_executor import ImmediateScheduler
 from test_research_workflow import _verified_demo_revenue_claim
 from test_text_format_recovery import OfflineWire, format_rejection
-from test_text_output_recovery import _bad, _execute, _prepare, _request_row, _action_row
+from test_text_output_recovery import (
+    _assert_saved_candidate, _bad, _execute, _logical_candidate, _prepare,
+    _request_row, _action_row,
+)
 
 
 @pytest.mark.parametrize("initial", [_bad("invalid_json"), format_rejection()])
@@ -54,11 +57,11 @@ def test_original_response_cas_distinguishes_true_from_one_and_preserves_returne
     assert result["_output_repair"]["state"] == "pending"
     assert result["_output_repair"]["code"] == "RECOVERY_MODEL_REQUEST_COMMIT_CONTRACT_INVALID"
     assert len(provider.wires) == 2
-    assert json.loads(_request_row(store)["candidate_json"]) == changed
+    _assert_saved_candidate(store, _request_row(store), changed)
     saved = json.loads(_action_row(store)["result_json"])["candidate"]
     assert saved["original_digest"] == digest(original)
     assert saved["original_result"]["original_marker"] is True
-    assert saved["result"] == repaired
+    assert _logical_candidate(saved["result"]) == repaired
 
 
 def test_publication_failure_revalidates_paid_repair_without_another_wire(tmp_path):
@@ -73,10 +76,10 @@ def test_publication_failure_revalidates_paid_repair_without_another_wire(tmp_pa
     result = _execute(store, provider)
     assert result["_output_repair"]["state"] == "pending"
     assert result["_output_repair"]["code"] == "MODEL_REPAIR_LOCAL_PROCESSING_FAILED"
-    assert json.loads(_request_row(store)["candidate_json"]) == original
+    _assert_saved_candidate(store, _request_row(store), original)
     action = _action_row(store)
     assert action["state"] == "validating"
-    assert json.loads(action["result_json"])["candidate"]["result"] == repaired
+    assert _logical_candidate(json.loads(action["result_json"])["candidate"]["result"]) == repaired
     with store.connect() as db:
         db.execute("DROP TRIGGER fail_output_commit")
     assert _execute(store, provider) == repaired
@@ -137,7 +140,8 @@ def test_protocol_repair_still_requires_the_real_research_evidence_validator(tmp
     def produce(_spec, _inputs, _dependencies):
         with journal.bind("analysis", generation):
             return ModelStageExecutor(provider, ImmediateScheduler(), request_journal=journal).execute(
-                ModelStageRequest("analysis", "complete evidence rules", json.dumps(records)))
+                ModelStageRequest("analysis", "complete evidence rules", json.dumps(records),
+                                  protocol_repair_scope="single-item"))
 
     def verify(_spec, candidate, _inputs):
         proof = verify_agent_output(candidate, set(record_map), "en", record_map)

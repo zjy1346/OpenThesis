@@ -322,31 +322,12 @@ def has_sourced_disclosure(evidence: list[dict[str, Any]]) -> bool:
     return any(usable_disclosure(item) for rows in partitions.values() for item in rows)
 
 
-def route_materials(context: dict[str, Any], agent_id: str) -> dict[str, Any]:
+def partition_evidence(ledger):
+    """Partition original evidence without hydrating financial repair material."""
     partitions: dict[str, list[dict[str, Any]]] = {
         key: [] for key in ('quantitative_facts', 'business_disclosures', 'mda_disclosures',
                            'risk_disclosures', 'audit_disclosures', 'other_disclosures')
     }
-    # Keep the canonical ledger intact while exposing derived source blocks and
-    # repair material through separate, explicit channels.  Repair bodies are
-    # never model-visible without a stable caller-supplied target.
-    ledger = context.get('evidence', [])
-    if not isinstance(ledger, list):
-        ledger = []
-    structured = source_context(context, include_repair_audit=False)
-    observations = context.get('repair_observations', ())
-    targets = context.get('repair_targets', ())
-    if not isinstance(targets, (list, tuple)):
-        targets = ()
-    if not targets:
-        targets = question_repair_targets(context, agent_id)
-    targeted_repairs, repair_catalog = route_repair_observations(
-        observations, targets,
-    )
-    for item in targeted_repairs:
-        record = observation_source_record(item)
-        if record is not None:
-            item['analysis_source_id'] = record['evidence_id']
     diagnostics = []
     for item in ledger:
         if not isinstance(item, dict):
@@ -363,6 +344,26 @@ def route_materials(context: dict[str, Any], agent_id: str) -> dict[str, Any]:
             # cannot establish presence of an official disclosure body.
             bucket = TOPIC_PARTITION.get(topic, 'other_disclosures') if usable_disclosure(item) else 'other_disclosures'
         partitions[bucket].append(item)
+    return partitions, diagnostics
+
+
+def route_materials(context: dict[str, Any], agent_id: str) -> dict[str, Any]:
+    ledger = context.get('evidence', [])
+    if not isinstance(ledger, list):
+        ledger = []
+    partitions, diagnostics = partition_evidence(ledger)
+    structured = source_context(context, include_repair_audit=False)
+    observations = context.get('repair_observations', ())
+    targets = context.get('repair_targets', ())
+    if not isinstance(targets, (list, tuple)):
+        targets = ()
+    if not targets:
+        targets = question_repair_targets(context, agent_id)
+    targeted_repairs, repair_catalog = route_repair_observations(observations, targets)
+    for item in targeted_repairs:
+        record = observation_source_record(item)
+        if record is not None:
+            item['analysis_source_id'] = record['evidence_id']
     required = ROLE_REQUIRED.get(agent_id, ())
     topic_gaps = [key for key in required if not partitions[key]]
     disclosed = any(usable_disclosure(item) for rows in partitions.values() for item in rows)

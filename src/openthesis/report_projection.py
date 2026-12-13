@@ -466,7 +466,10 @@ _TYPED_SECTION_FIELDS = {
     "valuation_and_sensitivity": {"summary", "text", "body", "analysis", "conclusion", "valuation", "sensitivity", "assumptions", "limitations", "applicability", "reason", "currency", "discount_rate", "terminal_growth_rate", "horizon_years", "base_fcf_period", "cash_flow_basis", "assumption_status", "per_share_status", "status"},
     "evidence_and_methodology": {"summary", "text", "body", "analysis", "methodology", "limitations", "reporting_framework", "scenario_and_epistemic_discipline"},
     "executive_summary": {"summary", "text", "body", "analysis", "conclusion"},
-    "claims": {"text", "conclusion", "argument", "kind", "confidence", "title", "text_format_warning"},
+    "claims": {
+        "text", "conclusion", "argument", "kind", "confidence", "title",
+        "text_format_warning", "evidence_id", "claim_channel", "state",
+    },
     "business_model": {"summary", "body", "analysis", "conclusion", "possible_moats", "risks", "unknowns", "strengths", "concerns", "management_and_capital_allocation", "existing_growth_engines", "revenue_mix_and_channels"},
     "financial_quality": {"summary", "body", "analysis", "conclusion", "financial_analysis", "accounting_risk", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions", "cash_flow_and_working_capital_quality"},
     "balance_sheet": {"summary", "body", "analysis", "conclusion", "strengths", "concerns", "risks", "unknowns", "risk_flags", "benign_explanations", "follow_up_questions", "assets", "liabilities", "equity", "total_equity", "liquidity_inventory_and_liabilities"},
@@ -889,6 +892,8 @@ def _project_value(
             name = str(key)
             # Evidence counts are derived above from registered evidence IDs;
             # never copy model-supplied count values back over that result.
+            if root_section == "claims" and name in {"evidence_id", "claim_channel", "state"}:
+                continue  # Provenance belongs to ClaimView, never to user prose.
             if name in {"supporting_evidence_count", "contradicting_evidence_count"}:
                 continue
             if (
@@ -966,7 +971,9 @@ def project_report_value(
         value = normalize_content_aliases(value, claim=section == "claims")
 
     if not include_technical:
-        drift = project_report_diagnostics(value)
+        # Bare claim lists use the same schema as the enclosing final report.
+        diagnostic_value = {"claims": value} if section == "claims" and isinstance(value, (list, tuple)) else value
+        drift = project_report_diagnostics(diagnostic_value)
         if drift:
             _LOGGER.warning(
                 "report_projection_schema_drift",
@@ -1162,6 +1169,11 @@ def project_report_diagnostics(value: Any, *, include_technical: bool = False) -
                     )
                     and name not in _FIELD_LABELS
                     and name not in _REPORT_FIELDS
+                    and not (
+                        root_section in _TYPED_SECTION_FIELDS
+                        and allowed is not None
+                        and name in allowed
+                    )
                 ):
                     unknown.append(child_path)
                 walk(
